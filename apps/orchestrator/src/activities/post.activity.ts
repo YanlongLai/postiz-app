@@ -5,6 +5,7 @@ import {
   TemporalService,
 } from 'nestjs-temporal-core';
 import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.service';
+import { StoryFrameReceiptContext } from '@gitroom/nestjs-libraries/dtos/posts/story.frame.receipt.dto';
 import {
   NotificationService,
   NotificationType,
@@ -125,7 +126,7 @@ export class PostActivity {
 
       await this._temporalService.client
         .getRawClient()
-        .workflow.signalWithStart('postWorkflowV112', {
+        .workflow.signalWithStart('postWorkflowV113', {
           workflowId: `post_${post.id}`,
           taskQueue: 'main',
           signal: 'poke',
@@ -537,6 +538,82 @@ export class PostActivity {
       this.handleDisconnect(integration, () =>
         this.refreshAndRepeat(integration, (current) =>
           getIntegration.finalizePost(current.token, pendingData, current)
+        )
+      )
+    );
+  }
+
+  private async storyFrameReceiptContext(
+    integration: Integration,
+    postId: string,
+    publicationId: string
+  ): Promise<StoryFrameReceiptContext> {
+    const { receipts } = await this._postService.getStoryFrameReceipts(
+      integration.organizationId,
+      postId,
+      publicationId
+    );
+    return {
+      receipts,
+      record: (receipt) =>
+        this._postService.recordStoryFrameReceipt(
+          integration.organizationId,
+          postId,
+          publicationId,
+          receipt
+        ),
+    };
+  }
+
+  @ActivityMethod()
+  async checkPostStatusWithReceipts(
+    integration: Integration,
+    pendingData: any,
+    postId: string,
+    publicationId: string
+  ) {
+    integration = await this._integrationService.decryptTokens(integration);
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    const context = await this.storyFrameReceiptContext(
+      integration,
+      postId,
+      publicationId
+    );
+    return this.handleDisconnect(integration, () =>
+      provider.checkPostStatusWithReceipts(
+        integration.token,
+        pendingData,
+        integration,
+        context
+      )
+    );
+  }
+
+  @ActivityMethod()
+  async finalizePostWithReceipts(
+    integration: Integration,
+    pendingData: any,
+    postId: string,
+    publicationId: string
+  ) {
+    integration = await this._integrationService.decryptTokens(integration);
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    return withHeartbeat(() =>
+      this.handleDisconnect(integration, () =>
+        // Same in-activity retry as finalizePost (upstream refreshAndRepeat).
+        // The receipt context is re-read for every attempt, so a frame that
+        // was confirmed before the token was rejected is never sent again.
+        this.refreshAndRepeat(integration, async (current) =>
+          provider.finalizePostWithReceipts(
+            current.token,
+            pendingData,
+            current,
+            await this.storyFrameReceiptContext(current, postId, publicationId)
+          )
         )
       )
     );

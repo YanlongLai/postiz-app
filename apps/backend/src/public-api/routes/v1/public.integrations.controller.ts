@@ -61,6 +61,10 @@ import { GetOrgActivityDto } from '@gitroom/nestjs-libraries/dtos/analytics/get.
 import { ResetCreditsDto } from '@gitroom/nestjs-libraries/dtos/billing/reset.credits.dto';
 import { SubscriptionService } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/subscription.service';
 import dayjs from 'dayjs';
+import {
+  StoryFrameCapabilitiesDto,
+  StoryFrameReceiptsDto,
+} from '@gitroom/nestjs-libraries/dtos/posts/story.frame.receipt.dto';
 
 @ApiTags('Public API')
 @Controller('/public/v1')
@@ -130,6 +134,23 @@ export class PublicIntegrationsController {
   ) {
     Sentry.metrics.count('public_api-request', 1);
     return { date: await this._postsService.findFreeDateTime(org.id, id) };
+  }
+
+  @Get('/integrations/story-frame-capabilities')
+  async getStoryFrameCapabilities(
+    @GetOrgFromRequest() org: Organization
+  ): Promise<StoryFrameCapabilitiesDto> {
+    return this._postsService.getStoryFrameCapabilities(org.id);
+  }
+
+  // PublicAuthMiddleware supplies the authenticated organization, never a
+  // client-provided organization ID. No provider pending state is exposed.
+  @Get('/posts/:id/story-frame-receipts')
+  async getStoryFrameReceipts(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string
+  ): Promise<StoryFrameReceiptsDto> {
+    return this._postsService.getStoryFrameReceipts(org.id, id);
   }
 
   @Get('/posts')
