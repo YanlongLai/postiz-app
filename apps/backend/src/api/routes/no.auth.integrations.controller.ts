@@ -28,6 +28,7 @@ import { OrganizationService } from '@gitroom/nestjs-libraries/database/prisma/o
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { ThrottlerRealIpGuard } from '@gitroom/nestjs-libraries/throttler/throttler.provider';
 import { PermissionsService } from '@gitroom/backend/services/auth/permissions/permissions.service';
+import { MetaOAuthError } from '@gitroom/nestjs-libraries/integrations/social/meta.oauth.http';
 
 @ApiTags('Integrations')
 @Controller('/integrations')
@@ -186,7 +187,16 @@ export class NoAuthIntegrationsController {
           });
         }
 
-        console.log(`Authentication failed for ${integration}:`, err);
+        if (err instanceof MetaOAuthError) {
+          console.warn('Social OAuth authentication failed', err.toLog());
+        } else {
+          console.warn('Social OAuth authentication failed', {
+            provider: integration,
+            stage: 'unknown',
+            errorType: err instanceof Error ? err.name : typeof err,
+          });
+        }
+
         return res({
           error: 'Authentication failed',
           accessToken: '',
