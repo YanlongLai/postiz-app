@@ -14,7 +14,18 @@ import {
 import { Integration, Post, State } from '@prisma/client';
 import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
-import { AuthTokenDetails } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
+import { ApplicationFailure } from '@temporalio/activity';
+import {
+  isBeforeConnectError,
+  isTransientNetworkError,
+} from '@gitroom/nestjs-libraries/integrations/network.errors';
+import {
+  AuthTokenDetails,
+  PostDetails,
+  PostResponse,
+  PendingCheckResponse,
+  SocialProvider,
+} from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { RefreshIntegrationService } from '@gitroom/nestjs-libraries/integrations/refresh.integration.service';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
@@ -36,6 +47,11 @@ import {
   PublishedWithError,
   RefreshToken,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+
+type PublicationPost = Pick<
+  Post,
+  'id' | 'intervalInDays' | 'state' | 'releaseId' | 'releaseURL'
+>;
 
 // Drops fields the workflow and downstream activities never read — biggest wins are `error` (grows per retry) and `childrenPost` (Prisma side-loads it on every recursive row).
 function slimPost(post: any) {
@@ -239,31 +255,45 @@ export class PostActivity {
           posts
         );
 
-        return getIntegration.comment(
-          integration.internalId,
-          postId,
-          lastPostId,
-          integration.token,
-          await Promise.all(
-            (newPosts || []).map(async (p) => ({
-              id: p.id,
-              message: stripHtmlValidation(
-                getIntegration.editor,
-                p.content,
-                true,
-                false,
-                !/<\/?[a-z][\s\S]*>/i.test(p.content),
-                getIntegration.mentionFormat
-              ),
-              settings: JSON.parse(p.settings || '{}'),
-              media: await this._postService.updateMedia(
-                p.id,
-                JSON.parse(p.image || '[]'),
-                getIntegration?.convertToJPEG || false
-              ),
-            }))
-          ),
-          integration
+        const mappedPosts = await Promise.all(
+          (newPosts || []).map(async (p) => ({
+            id: p.id,
+            message: stripHtmlValidation(
+              getIntegration.editor,
+              p.content,
+              true,
+              false,
+              !/<\/?[a-z][\s\S]*>/i.test(p.content),
+              getIntegration.mentionFormat
+            ),
+            settings: JSON.parse(p.settings || '{}'),
+            media: await this._postService.updateMedia(
+              p.id,
+              JSON.parse(p.image || '[]'),
+              getIntegration?.convertToJPEG || false
+            ),
+          }))
+        );
+        const publish = () =>
+          getIntegration.comment(
+            integration.internalId,
+            postId,
+            lastPostId,
+            integration.token,
+            mappedPosts,
+            integration
+          );
+        if (integration.providerIdentifier !== 'threads') return publish();
+        const confirmed = await this.confirmedPublication(integration, posts);
+        if (confirmed) return confirmed;
+        return this.publishWithReconciliation(
+          integration,
+          posts,
+          mappedPosts.map((post) => ({
+            ...post,
+            replyToId: lastPostId || postId,
+          })),
+          publish
         );
       })
     );
@@ -293,7 +323,8 @@ export class PostActivity {
   // cannot be refreshed the error goes to the workflow like before.
   private async refreshAndRepeat<T>(
     integration: Integration,
-    func: (integration: Integration) => Promise<T>
+    func: (integration: Integration) => Promise<T>,
+    beforeRepeat?: () => Promise<void>
   ): Promise<T> {
     const getIntegration = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
@@ -318,12 +349,45 @@ export class PostActivity {
         await timer(10000);
       }
 
+      // DappGo: the repeat is a second mutation attempt. Where the provider
+      // can list its recent posts, the caller marks the post so the repeat
+      // first checks the platform and never re-sends an accepted create.
+      await beforeRepeat?.();
+
       return func({
         ...integration,
         token: refresh.accessToken,
         refreshToken: refresh.refreshToken || integration.refreshToken,
       });
     }
+  }
+
+  // A token rejected during finalize normally means nothing was created, but
+  // a finalizer can make several calls and the rejection can come after the
+  // create. Marking the attempt as uncertain makes the repeat reconcile with
+  // the platform first (findRecentPublication). Stories keep their
+  // container/receipt recovery and are not marked.
+  private async markRepeatUncertain(
+    integration: Integration,
+    pendingData: any,
+    postId: string | undefined,
+    startedAt: string
+  ) {
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    const id = pendingData?.__publicationPost?.id || postId;
+    if (!id || !provider.findRecentPublication) return;
+    const row = await this._postService.getPostById(
+      id,
+      integration.organizationId
+    );
+    if (!row || JSON.parse(row.settings || '{}').post_type === 'story') return;
+    await this._postService.setPublishAttemptUncertain(
+      id,
+      integration.organizationId,
+      startedAt
+    );
   }
 
   // A Disconnect error means the platform will keep rejecting this channel no
@@ -398,7 +462,12 @@ export class PostActivity {
       integration.id
     );
     if (!current || current.deletedAt) {
-      throw new BadBody('threads', '{}', '{}', 'Threads channel is unavailable');
+      throw new BadBody(
+        'threads',
+        '{}',
+        '{}',
+        'Threads channel is unavailable'
+      );
     }
 
     const failure = (message: string) =>
@@ -554,20 +623,25 @@ export class PostActivity {
     );
 
     setHeartbeatDetails(`${integration.providerIdentifier}: publish`);
-    const postNow =
-      allowPending && getIntegration.postPending
-        ? await getIntegration.postPending(
-            integration.internalId,
-            integration.token,
-            mappedPosts,
-            integration
-          )
-        : await getIntegration.post(
-            integration.internalId,
-            integration.token,
-            mappedPosts,
-            integration
-          );
+    const postNow = await this.publishWithReconciliation(
+      integration,
+      posts,
+      mappedPosts,
+      async () =>
+        allowPending && getIntegration.postPending
+          ? getIntegration.postPending(
+              integration.internalId,
+              integration.token,
+              mappedPosts,
+              integration
+            )
+          : getIntegration.post(
+              integration.internalId,
+              integration.token,
+              mappedPosts,
+              integration
+            )
+    );
 
     // The post is already published at this point: the streak is best-effort,
     // failing the activity here would retry it and publish again.
@@ -595,7 +669,222 @@ export class PostActivity {
     return postNow;
   }
 
-  private async confirmedPublication(integration: Integration, posts: Post[]) {
+  private reconciliationEnabled(provider: SocialProvider, post: PostDetails) {
+    return (
+      !!provider.findRecentPublication && post.settings?.post_type !== 'story'
+    );
+  }
+
+  private async reconcilePublications(
+    integration: Integration,
+    mappedPosts: (PostDetails & { replyToId?: string })[]
+  ): Promise<PostResponse[] | undefined> {
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    const recovered: PostResponse[] = [];
+    for (const post of mappedPosts) {
+      if (!this.reconciliationEnabled(provider, post)) continue;
+      // Always read the persisted marker: workflow inputs predate the failure.
+      const current = await this._postService.getPostById(
+        post.id,
+        integration.organizationId
+      );
+      const marker = JSON.parse(
+        current?.settings || '{}'
+      ).publishAttemptUncertainAt;
+      if (!marker) continue;
+      let found: PostResponse | undefined;
+      try {
+        const timestamp = new Date(marker).getTime();
+        if (!Number.isFinite(timestamp))
+          throw new Error('Invalid publication uncertainty timestamp');
+        found = await provider.findRecentPublication(
+          integration,
+          integration.token,
+          post,
+          new Date(timestamp - 5 * 60 * 1000)
+        );
+      } catch (err) {
+        // Even provider BadBody/auth errors must leave reconciliation retryable.
+        // No create is safe until a read has established the previous outcome.
+        throw new ApplicationFailure(
+          'Recent publication lookup failed',
+          'publication_lookup',
+          false
+        );
+      }
+      if (found) {
+        await this._postService.updatePost(
+          post.id,
+          found.postId,
+          found.releaseURL
+        );
+        recovered.push(found);
+      }
+      // Receipt first, marker second: a crash between writes is handled by the
+      // persisted receipt guard on the next attempt.
+      await this._postService.setPublishAttemptUncertain(
+        post.id,
+        integration.organizationId
+      );
+    }
+    if (recovered.length) {
+      if (recovered.length !== mappedPosts.length) {
+        throw new BadBody(
+          integration.providerIdentifier,
+          '{}',
+          '{}',
+          'Part of this post is already published. Please check your account before posting again to avoid duplicates.'
+        );
+      }
+      return recovered;
+    }
+  }
+
+  private async publishAttempt<T>(
+    integration: Integration,
+    posts: PublicationPost[],
+    publish: () => Promise<T>
+  ): Promise<T> {
+    const startedAt = new Date().toISOString();
+    try {
+      return await publish();
+    } catch (err) {
+      if (isTransientNetworkError(err) && !isBeforeConnectError(err)) {
+        for (const post of posts) {
+          await this._postService.setPublishAttemptUncertain(
+            post.id,
+            integration.organizationId,
+            startedAt
+          );
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async publishWithReconciliation(
+    integration: Integration,
+    posts: PublicationPost[],
+    mappedPosts: (PostDetails & { replyToId?: string })[],
+    publish: () => Promise<PostResponse[]>
+  ): Promise<PostResponse[]> {
+    const recovered = await this.reconcilePublications(
+      integration,
+      mappedPosts
+    );
+    if (recovered) return recovered;
+    const result = await this.publishAttempt(integration, posts, publish);
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    return result?.map((response) => {
+      const post = posts.find((post) => post.id === response.id);
+      const mapped = mappedPosts.find((post) => post.id === response.id);
+      // The create may run in a later activity. Preserve the original receipt
+      // baseline so intentional repeat occurrences can still publish.
+      return response.status === 'pending' &&
+        post &&
+        mapped &&
+        this.reconciliationEnabled(provider, mapped)
+        ? {
+            ...response,
+            pendingData: {
+              ...response.pendingData,
+              __publicationPost: this.publicationPost(post),
+            },
+          }
+        : response;
+    });
+  }
+
+  private publicationPost(post: PublicationPost) {
+    const { id, intervalInDays, state, releaseId, releaseURL } = post;
+    return { id, intervalInDays, state, releaseId, releaseURL };
+  }
+
+  private carryPublicationPost(
+    result: PendingCheckResponse,
+    post?: PublicationPost
+  ) {
+    return post && 'pendingData' in result
+      ? {
+          ...result,
+          pendingData: { ...result.pendingData, __publicationPost: post },
+        }
+      : result;
+  }
+
+  private async pendingWithReconciliation(
+    integration: Integration,
+    pendingData: any,
+    postId: string | undefined,
+    run: (data: any) => Promise<PendingCheckResponse>,
+    mutation = false
+  ): Promise<PendingCheckResponse> {
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    const id = pendingData?.__publicationPost?.id || postId;
+    // Old in-flight histories may not carry a row identity. Their provider's
+    // existing container-status/receipt recovery remains in effect.
+    if (!id || !provider.findRecentPublication) return run(pendingData);
+    const row = await this._postService.getPostById(
+      id,
+      integration.organizationId
+    );
+    if (!row) throw new Error('Publication post is unavailable');
+    const settings = JSON.parse(row.settings || '{}');
+    if (settings.post_type === 'story') return run(pendingData);
+    const original: PublicationPost =
+      pendingData.__publicationPost || this.publicationPost(row);
+    const confirmed = await this.confirmedPublication(integration, [original]);
+    if (confirmed)
+      return {
+        status: 'completed',
+        postId: confirmed[0].postId,
+        releaseURL: confirmed[0].releaseURL,
+      };
+    const post = {
+      id,
+      message: stripHtmlValidation(
+        provider.editor,
+        row.content,
+        true,
+        false,
+        !/<\/?[a-z][\s\S]*>/i.test(row.content),
+        provider.mentionFormat
+      ),
+      settings,
+      // Reconciliation needs the count, not media uploads/conversion.
+      media: JSON.parse(row.image || '[]'),
+    };
+    const recovered = await this.reconcilePublications(integration, [post]);
+    if (recovered)
+      return {
+        status: 'completed',
+        postId: recovered[0].postId,
+        releaseURL: recovered[0].releaseURL,
+      };
+    // The workflow checks status before retrying a deferred create. LinkedIn's
+    // interrupted-create guard can only be disarmed after a successful negative
+    // lookup; a failed lookup above must leave the handshake untouched.
+    const data =
+      settings.publishAttemptUncertainAt &&
+      integration.providerIdentifier === 'linkedin-page'
+        ? { ...pendingData, attempting: false, confirmed: false }
+        : pendingData;
+    const result = mutation
+      ? await this.publishAttempt(integration, [original], () => run(data))
+      : await run(data);
+    return this.carryPublicationPost(result, original);
+  }
+
+  private async confirmedPublication(
+    integration: Integration,
+    posts: PublicationPost[]
+  ): Promise<PostResponse[] | undefined> {
     const results = [];
     let unconfirmed = false;
     for (const post of posts) {
@@ -618,6 +907,12 @@ export class PostActivity {
       ) {
         unconfirmed = true;
         continue;
+      }
+      if (JSON.parse(current.settings || '{}').publishAttemptUncertainAt) {
+        await this._postService.setPublishAttemptUncertain(
+          post.id,
+          integration.organizationId
+        );
       }
       results.push({
         id: post.id,
@@ -645,7 +940,13 @@ export class PostActivity {
     );
 
     return this.handleDisconnect(integration, (integration) =>
-      getIntegration.checkPostStatus(integration.token, pendingData, integration)
+      this.pendingWithReconciliation(
+        integration,
+        pendingData,
+        undefined,
+        (data) =>
+          getIntegration.checkPostStatus(integration.token, data, integration)
+      )
     );
   }
 
@@ -655,15 +956,31 @@ export class PostActivity {
     const getIntegration = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
     );
+    const startedAt = new Date().toISOString();
 
     return withHeartbeat(() =>
       // handleDisconnect hands over the persisted (and, for Threads, freshly
-      // refreshed) channel; upstream refreshAndRepeat then covers the
-      // refreshRepeat providers. Both retry only after an explicit token
-      // rejection, which proves the platform did not accept the mutation.
+      // refreshed) channel. Upstream refreshAndRepeat covers the refreshRepeat
+      // providers; every attempt, including the repeat, goes through the
+      // check-before-resend of pendingWithReconciliation.
       this.handleDisconnect(integration, (integration) =>
-        this.refreshAndRepeat(integration, (current) =>
-          getIntegration.finalizePost(current.token, pendingData, current)
+        this.refreshAndRepeat(
+          integration,
+          (current) =>
+            this.pendingWithReconciliation(
+              current,
+              pendingData,
+              undefined,
+              (data) => getIntegration.finalizePost(current.token, data, current),
+              true
+            ),
+          () =>
+            this.markRepeatUncertain(
+              integration,
+              pendingData,
+              undefined,
+              startedAt
+            )
         )
       )
     );
@@ -708,11 +1025,13 @@ export class PostActivity {
       publicationId
     );
     return this.handleDisconnect(integration, (integration) =>
-      provider.checkPostStatusWithReceipts(
-        integration.token,
-        pendingData,
-        integration,
-        context
+      this.pendingWithReconciliation(integration, pendingData, postId, (data) =>
+        provider.checkPostStatusWithReceipts(
+          integration.token,
+          data,
+          integration,
+          context
+        )
       )
     );
   }
@@ -728,18 +1047,41 @@ export class PostActivity {
     const provider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
     );
+    const startedAt = new Date().toISOString();
     return withHeartbeat(() =>
       this.handleDisconnect(integration, (integration) =>
         // Same in-activity retry as finalizePost (upstream refreshAndRepeat).
         // The receipt context is re-read for every attempt, so a frame that
         // was confirmed before the token was rejected is never sent again.
-        this.refreshAndRepeat(integration, async (current) =>
-          provider.finalizePostWithReceipts(
-            current.token,
-            pendingData,
-            current,
-            await this.storyFrameReceiptContext(current, postId, publicationId)
-          )
+        this.refreshAndRepeat(
+          integration,
+          async (current) => {
+            const context = await this.storyFrameReceiptContext(
+              current,
+              postId,
+              publicationId
+            );
+            return this.pendingWithReconciliation(
+              current,
+              pendingData,
+              postId,
+              (data) =>
+                provider.finalizePostWithReceipts(
+                  current.token,
+                  data,
+                  current,
+                  context
+                ),
+              true
+            );
+          },
+          () =>
+            this.markRepeatUncertain(
+              integration,
+              pendingData,
+              postId,
+              startedAt
+            )
         )
       )
     );
