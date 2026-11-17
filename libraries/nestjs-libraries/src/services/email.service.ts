@@ -7,6 +7,10 @@ import { SesProvider } from '@gitroom/nestjs-libraries/emails/ses.provider';
 import { TemporalService } from 'nestjs-temporal-core';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { randomUUID } from 'crypto';
+import {
+  applyBrandName,
+  brandNameServerSide,
+} from '@gitroom/helpers/utils/brand';
 
 @Injectable()
 export class EmailService {
@@ -75,12 +79,18 @@ export class EmailService {
       return;
     }
 
-    const settingsUrl = `${process.env.FRONTEND_URL}/settings`;
+    const settingsUrl = `${
+      process.env.BRAND_PUBLIC_URL || process.env.FRONTEND_URL
+    }/settings`;
     // Mail clients show an unsubscribe link next to the sender, it opens the
     // settings where the email notifications can be turned off
     const headers = process.env.FRONTEND_URL
       ? { 'List-Unsubscribe': `<${settingsUrl}>` }
       : undefined;
+    // White-label: every outgoing email carries the configured product name.
+    const brandName = brandNameServerSide();
+    subject = applyBrandName(subject, brandName);
+    html = applyBrandName(html, brandName);
 
     const modifiedHtml = `
     <div style="

@@ -3,13 +3,15 @@ import { useSearchParams } from 'next/navigation';
 import { ModalWrapperComponent } from '@gitroom/frontend/components/new-launch/modal.wrapper.component';
 import { useModals } from '@gitroom/frontend/components/layout/new-modal';
 import { Button } from '@gitroom/react/form/button';
+import { brandText } from '@gitroom/helpers/utils/brand.client';
 
 export const PreConditionComponentModal: FC = () => {
   const modal = useModals();
   return (
     <div className="flex flex-col gap-[16px]">
       <div className="whitespace-pre-line">
-        This social channel was previously connected to another Postiz account.
+        This social channel was previously connected to another{' '}
+        {brandText('Postiz')} account.
         {'\n'}
         To connect it during your trial, you can end the trial now: your plan's
         first payment is charged today instead of at the end of the trial, and
@@ -25,7 +27,9 @@ export const PreConditionComponentModal: FC = () => {
         >
           End trial and pay now
         </Button>
-        <Button onClick={modal.closeCurrent} secondary={true}>Cancel</Button>
+        <Button onClick={modal.closeCurrent} secondary={true}>
+          Cancel
+        </Button>
       </div>
     </div>
   );
