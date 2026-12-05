@@ -1,0 +1,38 @@
+name: gitea-postiz-provider-tests
+
+# Light lane only (runs-on: dappgo-ci). No monorepo install or build: the job
+# installs the exact-pinned set in ci/provider-tests and runs the
+# social-provider unit tests with a standalone ts-jest config.
+on:
+  push:
+    # Every branch: GitHub PR branches reach Gitea through the mirror, so this
+    # is the pre-merge run. Gitea pull_request events never fire here.
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  provider-tests:
+    runs-on: dappgo-ci
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Social provider unit tests
+        working-directory: ci/provider-tests
+        run: |
+          set -Eeuo pipefail
+          # Node 22 and npm come pinned from the dappgo-ci runner image.
+          [[ "$(node --version)" == v22.* ]]
+          node --version
+          npm --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          # Generates only the Prisma client types/enums the providers import;
+          # no database is touched.
+          npm run generate
+          npm test

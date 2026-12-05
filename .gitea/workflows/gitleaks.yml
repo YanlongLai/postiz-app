@@ -1,0 +1,84 @@
+name: gitea-postiz-gitleaks
+
+on:
+  push:
+    # Every branch: GitHub PR branches reach Gitea through the 15-minute mirror,
+    # so this is the pre-merge run. Gitea pull_request events never fire here.
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  gitleaks:
+    runs-on: dappgo-ci
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download, verify, and run pinned gitleaks
+        env:
+          GITLEAKS_EVENT_NAME: ${{ github.event_name }}
+          GITLEAKS_EVENT_BEFORE: ${{ github.event.before }}
+          GITLEAKS_SHA: ${{ github.sha }}
+          GITLEAKS_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITLEAKS_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -Eeuo pipefail
+
+          version="8.24.3"
+          job_temp="$(mktemp -d)"
+          trap 'rm -rf "$job_temp"' EXIT
+          archive="gitleaks_8.24.3_linux_x64.tar.gz"
+          checksums="gitleaks_8.24.3_checksums.txt"
+          release_url="https://github.com/gitleaks/gitleaks/releases/download/v8.24.3"
+
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$job_temp/$archive" "$release_url/$archive"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$job_temp/$checksums" "$release_url/$checksums"
+          (
+            cd "$job_temp"
+            sha256sum -c --ignore-missing "$checksums"
+          )
+          tar -xzf "$job_temp/$archive" -C "$job_temp" gitleaks
+          test -x "$job_temp/gitleaks"
+
+          # BEGIN gitleaks scan range (shared across DappGo repos; tests/test_gitleaks_scan_range.py)
+          # Never skip the scan. A force-push or new branch has no usable before-SHA (missing in
+          # the clone, or all zeros): scan the branch from its merge-base with origin/main
+          # instead, or the last 50 commits on main itself. An empty range scans HEAD.
+          all_zero_sha="0000000000000000000000000000000000000000"
+          head_sha="${GITLEAKS_SHA:-$(git rev-parse HEAD)}"
+          has_commit() { [[ -n "$1" && "$1" != "$all_zero_sha" ]] && git cat-file -e "${1}^{commit}" 2>/dev/null; }
+          scan_range=""
+          if [[ "$GITLEAKS_EVENT_NAME" = "push" ]] && has_commit "$GITLEAKS_EVENT_BEFORE"; then
+            scan_range="${GITLEAKS_EVENT_BEFORE}..${head_sha}"
+          elif [[ "$GITLEAKS_EVENT_NAME" = "pull_request" ]] && has_commit "$GITLEAKS_PR_BASE_SHA"; then
+            scan_range="${GITLEAKS_PR_BASE_SHA}..${GITLEAKS_PR_HEAD_SHA:-$head_sha}"
+          fi
+          if [[ -z "$scan_range" ]]; then
+            merge_base="$(git merge-base "$head_sha" origin/main 2>/dev/null || true)"
+            if [[ -n "$merge_base" && "$merge_base" != "$(git rev-parse "$head_sha")" ]]; then
+              scan_range="${merge_base}..${head_sha}"
+            else
+              scan_range="--max-count=50 ${head_sha}"
+            fi
+          fi
+          if [[ "$scan_range" == *..* && "$(git rev-list --count "$scan_range")" == 0 ]]; then
+            scan_range="--max-count=1 ${head_sha}"
+          fi
+          echo "gitleaks scan range: $scan_range ($(git rev-list --count ${scan_range}) commits)"
+          # END gitleaks scan range
+
+          gitleaks_args=(git --redact --no-banner --exit-code 1)
+          if [[ -f .gitleaks.toml ]]; then
+            gitleaks_args+=(--config .gitleaks.toml)
+          fi
+          "$job_temp/gitleaks" "${gitleaks_args[@]}" --log-opts="$scan_range" .
