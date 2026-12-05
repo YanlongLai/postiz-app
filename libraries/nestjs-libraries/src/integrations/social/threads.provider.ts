@@ -78,6 +78,11 @@ export class ThreadsProvider extends SocialAbstract implements SocialProvider {
     'threads_content_publish',
     'threads_manage_replies',
     'threads_manage_insights',
+    // Lets the comment-reply collector read replies on our own posts
+    // (GET /{media-id}/replies, /{media-id}/conversation). Existing tokens keep
+    // their original grant until the channel is reconnected; authenticate()
+    // does not run checkScopes, so a user who declines it still connects.
+    'threads_read_replies',
     // 'threads_profile_discovery',
   ];
   override maxConcurrentJob = 20; // Threads limits are per profile
