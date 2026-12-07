@@ -38,6 +38,7 @@ import { PostsService } from './posts.service';
 
 const published = {
   id: 'published-post',
+  integrationId: 'channel',
   state: 'PUBLISHED',
   publishDate: new Date('2026-12-01T10:00:00Z'),
   integration: { providerIdentifier: 'threads' },
@@ -341,5 +342,75 @@ describe('PUT /public/v1/posts/:id/status: queueing a published post', () => {
     await service.changePostStatus('org', draft.id, 'schedule');
     expect(repo.changeState).toHaveBeenCalledTimes(2);
     expect(repo.changeDate).not.toHaveBeenCalled();
+  });
+});
+
+describe('machine contract of the 400 (code + offending posts)', () => {
+  const refusal = async (run: Promise<unknown>) => {
+    const error: BadRequestException = await run.then(
+      () => {
+        throw new Error('expected a refusal');
+      },
+      (err) => err
+    );
+    expect(error).toBeInstanceOf(BadRequestException);
+    expect(error.getStatus()).toBe(400);
+    return error.getResponse() as any;
+  };
+
+  it('carries the stable code, the human message and the published post', async () => {
+    const { service } = setup({ byId: { [published.id]: published } });
+
+    const body400 = await refusal(
+      service.createPost('org', body('schedule', { id: published.id }), 'API')
+    );
+    expect(body400).toEqual({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: 'ALREADY_PUBLISHED',
+      message: expect.stringMatching(/^This post was already published on /),
+      published: [{ index: 0, postId: published.id, integration: 'channel' }],
+    });
+  });
+
+  it('lists every published post of a multi-post request by index, and only those', async () => {
+    const other = { ...published, id: 'published-by-group' };
+    const { service, repo } = setup({
+      byId: { [published.id]: published },
+      publishedInGroup: { 'group-9:channel-c': other },
+    });
+    const request = body('schedule', { integration: 'channel-a' });
+    request.posts.push(
+      body('schedule', { id: published.id, integration: 'channel-b' }).posts[0],
+      body('schedule', { group: 'group-9', integration: 'channel-c' }).posts[0],
+      body('schedule', { integration: 'channel-d' }).posts[0]
+    );
+
+    const body400 = await refusal(service.createPost('org', request, 'API'));
+    expect(body400.code).toBe('ALREADY_PUBLISHED');
+    expect(body400.published).toEqual([
+      { index: 1, postId: published.id, integration: 'channel-b' },
+      {
+        index: 2,
+        postId: 'published-by-group',
+        integration: 'channel-c',
+        group: 'group-9',
+      },
+    ]);
+    // nothing of the request was written, so the unlisted posts were not sent
+    expect(repo.createOrUpdatePost).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['changeDate', (s: PostsService) => s.changeDate('org', published.id, '2026-12-08T10:00:00', 'schedule')],
+    ['changePostStatus', (s: PostsService) => s.changePostStatus('org', published.id, 'schedule')],
+  ])('%s answers with the same code and the post id', async (_name, run) => {
+    const { service } = setup({ byId: { [published.id]: published } });
+
+    const body400 = await refusal(run(service));
+    expect(body400.code).toBe('ALREADY_PUBLISHED');
+    expect(body400.published).toEqual([
+      { index: 0, postId: published.id, integration: 'channel' },
+    ]);
   });
 });

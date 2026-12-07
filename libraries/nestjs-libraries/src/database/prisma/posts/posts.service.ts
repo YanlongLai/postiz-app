@@ -69,6 +69,18 @@ import {
   StoryFrameReceiptsDto,
 } from '@gitroom/nestjs-libraries/dtos/posts/story.frame.receipt.dto';
 
+// DappGo patch: stable machine contract of the republish guard's 400.
+export const ALREADY_PUBLISHED_CODE = 'ALREADY_PUBLISHED';
+export type AlreadyPublishedPost = {
+  // position of the post in the request's `posts` (0 for a single-post call)
+  index: number;
+  // the already published Postiz post
+  postId: string;
+  integration: string | null;
+  // set when the request reached it through its group instead of its id
+  group?: string;
+};
+
 type PostWithConditionals = Post & {
   integration?: Integration;
   childrenPost: Post[];
@@ -1311,19 +1323,16 @@ export class PostsService {
   // DappGo patch (upstream removed this in 951cb5e4): a schedule-type save
   // targeting an already-PUBLISHED post would publish it again to the
   // platform, so it needs the explicit `republish` opt-in. The message doubles
-  // as the confirmation dialog for API/MCP automation.
-  private guardAgainstRepublish(
-    post: {
-      state: State;
+  // as the confirmation dialog for API/MCP automation; `code` and `published`
+  // are the stable machine contract (automation must not parse the message).
+  private republishRefused(
+    source: 'createPost' | 'changeDate' | 'changeStatus',
+    published: AlreadyPublishedPost[],
+    first: {
       publishDate: Date;
       integration?: { providerIdentifier: string };
-    } | null,
-    source: 'createPost' | 'changeDate' | 'changeStatus'
-  ) {
-    if (post?.state !== 'PUBLISHED') {
-      return;
     }
-
+  ) {
     const howToUpdate =
       source === 'createPost'
         ? `use type 'update'`
@@ -1331,21 +1340,48 @@ export class PostsService {
         ? `use action 'update'`
         : `leave its status as it is`;
 
-    throw new BadRequestException(
-      `This post was already published on ${dayjs
-        .utc(post.publishDate)
+    return new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: ALREADY_PUBLISHED_CODE,
+      message: `This post was already published on ${dayjs
+        .utc(first.publishDate)
         .format(
           'YYYY-MM-DD HH:mm'
         )} UTC. Saving it this way would publish it again to ${
-        post.integration?.providerIdentifier || 'the channel'
-      }. To edit without republishing, ${howToUpdate}. To intentionally publish again, pass republish: true.`
+        first.integration?.providerIdentifier || 'the channel'
+      }. To edit without republishing, ${howToUpdate}. To intentionally publish again, pass republish: true.`,
+      published,
+    });
+  }
+
+  private guardAgainstRepublish(
+    post: {
+      id: string;
+      state: State;
+      publishDate: Date;
+      integrationId?: string | null;
+      integration?: { providerIdentifier: string };
+    } | null,
+    source: 'changeDate' | 'changeStatus'
+  ) {
+    if (post?.state !== 'PUBLISHED') {
+      return;
+    }
+
+    throw this.republishRefused(
+      source,
+      [{ index: 0, postId: post.id, integration: post.integrationId || null }],
+      post
     );
   }
 
   // Runs for the whole request before anything is written, so a refused
   // request never leaves some of its channels saved. Covers a reused post id
   // and a reused group (the group's rows of that channel are replaced by new
-  // rows, which carry no platform id and would be sent as a new post).
+  // rows, which carry no platform id and would be sent as a new post). Every
+  // offending post of the request is reported, by its index in `posts`: the
+  // posts that are not listed were not published and were not saved.
   private async guardCreateAgainstRepublish(orgId: string, body: CreatePostDto) {
     if (
       (body.type !== 'schedule' && body.type !== 'now') ||
@@ -1354,26 +1390,44 @@ export class PostsService {
       return;
     }
 
-    for (const post of body.posts || []) {
+    const published: AlreadyPublishedPost[] = [];
+    let first: { publishDate: Date; integration?: { providerIdentifier: string } };
+    for (const [index, post] of (body.posts || []).entries()) {
+      const integration = post.integration?.id || null;
+      let found: { id: string; byGroup: boolean; row: typeof first } | undefined;
       const ids = [
         ...new Set((post.value || []).map((p) => p.id).filter(Boolean)),
       ];
       for (const id of ids) {
-        this.guardAgainstRepublish(
-          await this._postRepository.getPostById(id, orgId),
-          'createPost'
-        );
+        const row = await this._postRepository.getPostById(id, orgId);
+        if (row?.state === 'PUBLISHED') {
+          found = { id: row.id, byGroup: false, row };
+          break;
+        }
       }
-      if (post.group && post.integration?.id) {
-        this.guardAgainstRepublish(
-          await this._postRepository.getPublishedPostOfGroup(
-            orgId,
-            post.group,
-            post.integration.id
-          ),
-          'createPost'
+      if (!found && post.group && integration) {
+        const row = await this._postRepository.getPublishedPostOfGroup(
+          orgId,
+          post.group,
+          integration
         );
+        if (row?.state === 'PUBLISHED') {
+          found = { id: row.id, byGroup: true, row };
+        }
       }
+      if (found) {
+        first = first || found.row;
+        published.push({
+          index,
+          postId: found.id,
+          integration,
+          ...(found.byGroup ? { group: post.group } : {}),
+        });
+      }
+    }
+
+    if (published.length) {
+      throw this.republishRefused('createPost', published, first);
     }
   }
 
