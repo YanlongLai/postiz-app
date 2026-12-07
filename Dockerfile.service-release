@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 # Reuse reviewed OS/native tooling, not the previous overlay's dependencies.
+# v2.26.1 port: upstream requires Node 22.23.4 (package.json engines). The base
+# digest below still carries Node 22.20.0, so this build stops at the version
+# check until the base image is rebuilt and both FROM digests are replaced.
 FROM ghcr.io/yanlonglai/postiz-app@sha256:79edf72054bef8a2d1f28378d3060ddec1d1c76578a4bdfac2a9826b197fa40d AS builder
 WORKDIR /release
 ENV STORAGE_PROVIDER=local
@@ -12,7 +15,7 @@ COPY apps/commands/package.json /release/apps/commands/
 COPY apps/sdk/package.json /release/apps/sdk/
 COPY apps/extension/package.json /release/apps/extension/
 COPY libraries/nestjs-libraries/src/database/prisma/schema.prisma /release/libraries/nestjs-libraries/src/database/prisma/
-RUN test "$(node --version)" = v22.20.0 \
+RUN test "$(node --version)" = v22.23.4 \
     && test "$(pnpm --version)" = 10.6.1 \
     && DATABASE_URL=postgresql://isolated:unused@127.0.0.1:1/isolated pnpm install --frozen-lockfile
 # Application edits no longer invalidate the locked dependency-install layer.
