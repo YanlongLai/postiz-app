@@ -1,10 +1,18 @@
 // @ts-check
 import { withSentryConfig } from '@sentry/nextjs';
+const sentryEnabled = Boolean(process.env.NEXT_PUBLIC_SENTRY_DSN || process.env.SENTRY_AUTH_TOKEN);
+const sentryUploadEnabled = Boolean(process.env.SENTRY_AUTH_TOKEN);
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // Next 16 defaults to Turbopack. The webpack hook below is compatibility-only;
+  // keep the bundler choice explicit even when Sentry is not configured.
+  turbopack: {},
   experimental: {
     proxyTimeout: 90_000,
+    cpus: 2,
+    webpackBuildWorker: true,
+    webpackMemoryOptimizations: true,
   },
   // Document-Policy header for browser profiling
   async headers() {
@@ -21,13 +29,16 @@ const nextConfig = {
     ];
   },
   reactStrictMode: false,
+  // The sanitizer's Node DOM implementation loads packaged CSS by __dirname.
+  // Keep its server dependency tree intact rather than relocating it into pages.
+  serverExternalPackages: ['isomorphic-dompurify', 'jsdom'],
   // Enable production sourcemaps for Sentry
-  productionBrowserSourceMaps: true,
+  productionBrowserSourceMaps: sentryUploadEnabled,
 
   // Custom webpack config to ensure sourcemaps are generated properly
   webpack: (config, { buildId, dev, isServer, defaultLoaders }) => {
     // Enable sourcemaps for both client and server in production
-    if (!dev) {
+    if (!dev && sentryUploadEnabled) {
       config.devtool = isServer ? 'source-map' : 'hidden-source-map';
     }
 
@@ -56,14 +67,14 @@ const nextConfig = {
   },
 };
 
-export default withSentryConfig(nextConfig, {
+export default sentryEnabled ? withSentryConfig(nextConfig, {
   org: process.env.SENTRY_ORG,
   project: process.env.SENTRY_PROJECT,
   authToken: process.env.SENTRY_AUTH_TOKEN,
 
   // Sourcemap configuration optimized for monorepo
   sourcemaps: {
-    disable: false,
+    disable: !sentryUploadEnabled,
     // More comprehensive asset patterns for monorepo
     assets: [
       '.next/static/**/*.js',
@@ -79,13 +90,13 @@ export default withSentryConfig(nextConfig, {
       '**/*.test.js',
       '**/*.spec.js',
     ],
-    deleteSourcemapsAfterUpload: true,
+    deleteSourcemapsAfterUpload: sentryUploadEnabled,
   },
 
   // Release configuration
   release: {
-    create: true,
-    finalize: true,
+    create: sentryUploadEnabled,
+    finalize: sentryUploadEnabled,
     // Use git commit hash for releases in monorepo
     name:
       process.env.VERCEL_GIT_COMMIT_SHA || process.env.GITHUB_SHA || undefined,
@@ -108,4 +119,4 @@ export default withSentryConfig(nextConfig, {
     // Don't fail the build if Sentry upload fails in monorepo context
     return;
   },
-});
+}) : nextConfig;
