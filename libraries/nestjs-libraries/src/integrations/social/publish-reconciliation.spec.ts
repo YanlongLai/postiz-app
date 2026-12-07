@@ -493,7 +493,7 @@ describe('LinkedIn Page lookup', () => {
     expect(new URL(url).searchParams.get('q')).toBe('author');
     expect(options.headers).toMatchObject({
       Authorization: 'Bearer test-token',
-      'Linkedin-Version': '202601',
+      'Linkedin-Version': '202611',
       'X-Restli-Protocol-Version': '2.0.0',
     });
   });

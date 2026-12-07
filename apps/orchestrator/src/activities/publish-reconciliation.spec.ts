@@ -92,7 +92,11 @@ function setup(Provider: any = ThreadsProvider, settings: any = {}) {
     service as any,
     null!,
     { getSocialIntegration: () => provider } as any,
-    { getIntegrationById: async () => integration } as any,
+    {
+      getIntegrationById: async () => integration,
+      // upstream 4ff97adf: activities decrypt stored tokens first
+      decryptTokens: async (value: any) => value,
+    } as any,
     null!,
     null!,
     null!,

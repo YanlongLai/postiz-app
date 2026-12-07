@@ -53,7 +53,12 @@ describe('activity publication receipt guard', () => {
       } as any,
       null!,
       { getSocialIntegration } as any,
-      null!,
+      // Threads publishes reload persisted credentials first.
+      {
+        getIntegrationById: jest.fn(async () => integration),
+        // upstream 4ff97adf: activities decrypt stored tokens first
+        decryptTokens: async (value: any) => value,
+      } as any,
       null!,
       null!,
       null!,

@@ -65,6 +65,7 @@ describe('Threads publish token recovery', () => {
   let http: jest.SpyInstance;
   let database: {
     getIntegrationById: jest.Mock;
+    decryptTokens: jest.Mock;
     createOrUpdateIntegration: jest.Mock;
     refreshNeeded: jest.Mock;
     informAboutRefreshError: jest.Mock;
@@ -91,6 +92,8 @@ describe('Threads publish token recovery', () => {
     stored = { ...integration };
     database = {
       getIntegrationById: jest.fn(async () => ({ ...stored })),
+      // upstream 4ff97adf: activities decrypt stored tokens first
+      decryptTokens: jest.fn(async (value: any) => value),
       createOrUpdateIntegration: jest.fn(async (...args: any[]) => {
         stored = {
           ...stored,
@@ -173,7 +176,11 @@ describe('Threads publish token recovery', () => {
         'new-token'
       );
       expect(refreshCalls()).toHaveLength(1);
-      expect(database.createOrUpdateIntegration).toHaveBeenCalledWith(
+      // upstream appended optional arguments (root id of the login) after
+      // the expiry; the stored channel, tokens and lifetime are what matter
+      expect(
+        database.createOrUpdateIntegration.mock.calls[0].slice(0, 11)
+      ).toEqual([
         undefined,
         false,
         'org',
@@ -184,8 +191,8 @@ describe('Threads publish token recovery', () => {
         'threads',
         'new-token',
         'new-token',
-        (58 * DAY) / 1000
-      );
+        (58 * DAY) / 1000,
+      ]);
       expect(stored.tokenExpiration.getTime()).toBe(NOW + 58 * DAY);
       expect(integration.token).toBe('old-token');
     }

@@ -533,6 +533,11 @@ export class PostActivity {
     posts: Post[],
     allowPending: boolean
   ) {
+    // DappGo (#15): a persisted platform id wins over every other check, so a
+    // retry of an already published post never reaches the provider again.
+    const confirmed = await this.confirmedPublication(integration, posts);
+    if (confirmed) return confirmed;
+
     // The channel still holds the account id of the login step: no page was
     // selected, so the platform would reject the post. Thrown as BadBody so
     // every workflow version - frozen once on main - fails the post with this
@@ -573,8 +578,6 @@ export class PostActivity {
     posts: Post[],
     allowPending: boolean
   ) {
-    const confirmed = await this.confirmedPublication(integration, posts);
-    if (confirmed) return confirmed;
     // Stage markers: whatever ran last is what a timed-out activity reports.
     // Providers that go through this.fetch overwrite these with the exact URL;
     // the ones on their own HTTP client (x, youtube, bluesky) are still

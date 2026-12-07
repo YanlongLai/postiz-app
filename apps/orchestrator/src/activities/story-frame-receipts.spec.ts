@@ -41,7 +41,11 @@ describe('receipt activity persistence plumbing', () => {
       if (version !== undefined) process.env.POSTIZ_WORKFLOW_VERSION = version;
       const signalWithStart = jest.fn().mockResolvedValue(undefined);
       const activity = new PostActivity(
-        { searchForMissingThreeHoursPosts: async () => [{ id: 'post', organizationId: 'org', integration: { providerIdentifier: 'instagram' } }] } as any,
+        {
+          searchForMissingThreeHoursPosts: async () => [{ id: 'post', organizationId: 'org', integration: { providerIdentifier: 'instagram' } }],
+          // upstream re-reads the state before signalling (still queued here)
+          getPostState: async () => ({ state: 'QUEUE' }),
+        } as any,
         null!, null!, null!, null!, null!,
         { client: { getRawClient: () => ({ workflow: { signalWithStart } }) } } as any,
         null!
@@ -97,7 +101,7 @@ describe('receipt activity persistence plumbing', () => {
       { getStoryFrameReceipts, recordStoryFrameReceipt } as any,
       null!,
       { getSocialIntegration: () => provider } as any,
-      null!,
+      { decryptTokens: async (value: any) => value } as any,
       null!,
       null!,
       null!,
@@ -156,7 +160,7 @@ describe('receipt activity persistence plumbing', () => {
       } as any,
       null!,
       { getSocialIntegration: () => provider } as any,
-      null!,
+      { decryptTokens: async (value: any) => value } as any,
       null!,
       null!,
       null!,
