@@ -16,7 +16,13 @@ export class RefreshIntegrationService {
     private _integrationService: IntegrationService,
     private _temporalService: TemporalService
   ) {}
-  async refresh(integration: Integration, cause = ''): Promise<false | AuthTokenDetails> {
+  // markOnFailure=false is for read paths (analytics): a failed refresh there
+  // must not flag the channel or notify, or a read could stop publishing.
+  async refresh(
+    integration: Integration,
+    cause = '',
+    markOnFailure = true
+  ): Promise<false | AuthTokenDetails> {
     const socialProvider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
     );
@@ -43,7 +49,12 @@ export class RefreshIntegrationService {
       };
     }
 
-    const refresh = await this.refreshProcess(integration, socialProvider, cause);
+    const refresh = await this.refreshProcess(
+      integration,
+      socialProvider,
+      cause,
+      markOnFailure
+    );
 
     if (!refresh) {
       return false as const;
@@ -93,13 +104,18 @@ export class RefreshIntegrationService {
   private async refreshProcess(
     integration: Integration,
     socialProvider: SocialProvider,
-    cause = ''
+    cause = '',
+    markOnFailure = true
   ): Promise<AuthTokenDetails | false> {
     const refresh: false | AuthTokenDetails = await socialProvider
       .refreshToken(integration.refreshToken)
       .catch((err) => false);
 
     if (!refresh || !refresh.accessToken) {
+      if (!markOnFailure) {
+        return false;
+      }
+
       // informAboutRefreshError (with the failure cause) already notifies
       // the user, and refreshNeeded sets the same flag disconnectChannel
       // would — calling disconnectChannel here sent a second, cause-less

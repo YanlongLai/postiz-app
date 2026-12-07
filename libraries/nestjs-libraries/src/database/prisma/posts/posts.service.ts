@@ -363,8 +363,11 @@ export class PostsService {
       dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) ||
       forceRefresh
     ) {
+      // Analytics is a read: a failed refresh must not flag the channel.
       const data = await this._refreshIntegrationService.refresh(
-        getIntegration
+        getIntegration,
+        '',
+        false
       );
       if (!data) {
         return [];
@@ -379,7 +382,6 @@ export class PostsService {
           await timer(10000);
         }
       } else {
-        await this._integrationService.disconnectChannel(orgId, getIntegration);
         return [];
       }
     }
