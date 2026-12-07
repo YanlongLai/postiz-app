@@ -1,0 +1,292 @@
+// DappGo patch: the republish guard upstream removed in 951cb5e4. A save or a
+// reschedule that would send an already published post again answers 400
+// unless the caller passes the explicit `republish: true`.
+jest.mock('@gitroom/nestjs-libraries/integrations/integration.manager', () => ({
+  IntegrationManager: class {},
+}));
+jest.mock(
+  '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service',
+  () => ({ IntegrationService: class {} })
+);
+jest.mock(
+  '@gitroom/nestjs-libraries/database/prisma/media/media.service',
+  () => ({ MediaService: class {} })
+);
+jest.mock('@gitroom/nestjs-libraries/short-linking/short.link.service', () => ({
+  ShortLinkService: class {},
+}));
+jest.mock('@gitroom/nestjs-libraries/openai/openai.service', () => ({
+  OpenaiService: class {},
+}));
+jest.mock(
+  '@gitroom/nestjs-libraries/integrations/refresh.integration.service',
+  () => ({ RefreshIntegrationService: class {} })
+);
+jest.mock('@gitroom/nestjs-libraries/upload/upload.factory', () => ({
+  UploadFactory: { createStorage: () => ({}) },
+}));
+jest.mock('@gitroom/nestjs-libraries/redis/redis.service', () => ({
+  ioRedis: {},
+}));
+jest.mock('@gitroom/helpers/utils/sanitize.post.content', () => ({
+  sanitizePostContent: (value: string) => value,
+  postContentPlainText: (value: string) => value,
+}));
+
+import { BadRequestException } from '@nestjs/common';
+import { PostsService } from './posts.service';
+
+const published = {
+  id: 'published-post',
+  state: 'PUBLISHED',
+  publishDate: new Date('2026-12-01T10:00:00Z'),
+  integration: { providerIdentifier: 'threads' },
+};
+const queued = { ...published, id: 'queued-post', state: 'QUEUE' };
+
+function setup(options: {
+  byId?: Record<string, any>;
+  publishedInGroup?: Record<string, any>;
+}) {
+  const repo = {
+    getPostById: jest.fn(async (id: string) => options.byId?.[id] || null),
+    getPublishedPostOfGroup: jest.fn(
+      async (_org: string, group: string, integration: string) =>
+        options.publishedInGroup?.[`${group}:${integration}`] || null
+    ),
+    countPostsOfOtherOrganizations: jest.fn(async () => 0),
+    // an empty save ends createPost right after the write
+    createOrUpdatePost: jest.fn(async () => ({ posts: [] as any[] })),
+    changeDate: jest.fn(async () => ({ id: 'changed' })),
+  };
+  const service = new PostsService(
+    repo as any,
+    { getSocialIntegration: () => ({}) } as any,
+    null!,
+    null!,
+    null!,
+    null!,
+    null!,
+    null!,
+    { canAttach: async () => true } as any
+  );
+  // no Temporal in a unit test
+  jest
+    .spyOn(service, 'startWorkflow')
+    .mockImplementation(async () => undefined as any);
+  return { service, repo };
+}
+
+const body = (
+  type: string,
+  post: { id?: string; group?: string; integration?: string },
+  extra: Record<string, unknown> = {}
+) =>
+  ({
+    type,
+    shortLink: false,
+    date: '2026-12-08T10:00:00',
+    tags: [],
+    posts: [
+      {
+        integration: { id: post.integration || 'channel' },
+        ...(post.group ? { group: post.group } : {}),
+        value: [
+          { content: 'hello', image: [], ...(post.id ? { id: post.id } : {}) },
+        ],
+        settings: { __type: 'threads' },
+      },
+    ],
+    ...extra,
+  } as any);
+
+describe('POST /posts: reusing a published post', () => {
+  it.each(['schedule', 'now'])(
+    'refuses type %s with the id of a published post and writes nothing',
+    async (type) => {
+      const { service, repo } = setup({ byId: { [published.id]: published } });
+
+      const save = service.createPost(
+        'org',
+        body(type, { id: published.id }),
+        'API'
+      );
+      await expect(save).rejects.toBeInstanceOf(BadRequestException);
+      await expect(save).rejects.toThrow(/already published on 2026-12-01 10:00 UTC/);
+      await expect(save).rejects.toThrow(/republish: true/);
+      expect(repo.getPostById).toHaveBeenCalledWith(published.id, 'org');
+      expect(repo.createOrUpdatePost).not.toHaveBeenCalled();
+    }
+  );
+
+  it('refuses a published comment id further down the thread', async () => {
+    const { service, repo } = setup({ byId: { [published.id]: published } });
+    const request = body('schedule', { id: 'new-root' });
+    request.posts[0].value.push({
+      content: 'reply',
+      image: [],
+      id: published.id,
+    });
+
+    await expect(
+      service.createPost('org', request, 'API')
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(repo.createOrUpdatePost).not.toHaveBeenCalled();
+  });
+
+  it('refuses a request that reuses only the group of a published post', async () => {
+    const { service, repo } = setup({
+      publishedInGroup: { 'group-1:channel': published },
+    });
+
+    await expect(
+      service.createPost('org', body('schedule', { group: 'group-1' }), 'API')
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(repo.getPublishedPostOfGroup).toHaveBeenCalledWith(
+      'org',
+      'group-1',
+      'channel'
+    );
+    expect(repo.createOrUpdatePost).not.toHaveBeenCalled();
+  });
+
+  it('refuses the whole request before saving any channel', async () => {
+    const { service, repo } = setup({ byId: { [published.id]: published } });
+    const request = body('schedule', {});
+    request.posts.push(body('schedule', { id: published.id }).posts[0]);
+
+    await expect(
+      service.createPost('org', request, 'API')
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(repo.createOrUpdatePost).not.toHaveBeenCalled();
+  });
+
+  it.each([true])('republish: %s is the explicit opt-in', async (republish) => {
+    const { service, repo } = setup({
+      byId: { [published.id]: published },
+      publishedInGroup: { 'group-1:channel': published },
+    });
+
+    await service.createPost(
+      'org',
+      body('schedule', { id: published.id, group: 'group-1' }, { republish }),
+      'API'
+    );
+    expect(repo.createOrUpdatePost).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['true', 1, 'yes'])(
+    'a non-boolean republish (%p) does not opt in',
+    async (republish) => {
+      const { service, repo } = setup({ byId: { [published.id]: published } });
+
+      await expect(
+        service.createPost(
+          'org',
+          body('schedule', { id: published.id }, { republish }),
+          'API'
+        )
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(repo.createOrUpdatePost).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['update', 'draft'])(
+    'type %s on a published post is not a republish and stays allowed',
+    async (type) => {
+      const { service, repo } = setup({ byId: { [published.id]: published } });
+
+      await service.createPost('org', body(type, { id: published.id }), 'API');
+      expect(repo.getPostById).not.toHaveBeenCalled();
+      expect(repo.createOrUpdatePost).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('a queued post and a new post are saved as before', async () => {
+    const { service, repo } = setup({ byId: { [queued.id]: queued } });
+
+    await service.createPost(
+      'org',
+      body('schedule', { id: queued.id, group: 'group-2' }),
+      'API'
+    );
+    await service.createPost('org', body('schedule', {}), 'API');
+    expect(repo.createOrUpdatePost).toHaveBeenCalledTimes(2);
+  });
+
+  it('a published post of another channel in the same group does not block', async () => {
+    // the editor adds a new channel to an opened post with that post's group
+    const { service, repo } = setup({
+      publishedInGroup: { 'group-1:channel': published },
+    });
+
+    await service.createPost(
+      'org',
+      body('schedule', { group: 'group-1', integration: 'other-channel' }),
+      'WEB'
+    );
+    expect(repo.createOrUpdatePost).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('PUT /posts/:id/date: rescheduling a published post', () => {
+  it('refuses action schedule without republish and leaves the row alone', async () => {
+    const { service, repo } = setup({ byId: { [published.id]: published } });
+
+    const change = service.changeDate(
+      'org',
+      published.id,
+      '2026-12-08T10:00:00',
+      'schedule'
+    );
+    await expect(change).rejects.toBeInstanceOf(BadRequestException);
+    await expect(change).rejects.toThrow(/use action 'update'/);
+    expect(repo.changeDate).not.toHaveBeenCalled();
+    expect(service.startWorkflow).not.toHaveBeenCalled();
+  });
+
+  it('reschedules on an explicit republish (the calendar sends it after its dialog)', async () => {
+    const { service, repo } = setup({ byId: { [published.id]: published } });
+
+    await service.changeDate(
+      'org',
+      published.id,
+      '2026-12-08T10:00:00',
+      'schedule',
+      true
+    );
+    expect(repo.changeDate).toHaveBeenCalledWith(
+      'org',
+      published.id,
+      '2026-12-08T10:00:00',
+      false,
+      'schedule'
+    );
+    expect(service.startWorkflow).toHaveBeenCalledTimes(1);
+  });
+
+  it("action 'update' only moves the date of a published post", async () => {
+    const { service, repo } = setup({ byId: { [published.id]: published } });
+
+    await service.changeDate(
+      'org',
+      published.id,
+      '2026-12-08T10:00:00',
+      'update'
+    );
+    expect(repo.changeDate).toHaveBeenCalledTimes(1);
+    expect(service.startWorkflow).not.toHaveBeenCalled();
+  });
+
+  it('a queued post is rescheduled without the flag', async () => {
+    const { service, repo } = setup({ byId: { [queued.id]: queued } });
+
+    await service.changeDate(
+      'org',
+      queued.id,
+      '2026-12-08T10:00:00',
+      'schedule'
+    );
+    expect(repo.changeDate).toHaveBeenCalledTimes(1);
+  });
+});

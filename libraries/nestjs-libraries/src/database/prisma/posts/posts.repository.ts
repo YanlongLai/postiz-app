@@ -1072,6 +1072,27 @@ export class PostsRepository {
     });
   }
 
+  // DappGo republish guard: a request that reuses a group replaces the rows of
+  // that group, so a published post of the same channel in it would go out
+  // again as a new row without a platform id.
+  getPublishedPostOfGroup(orgId: string, group: string, integrationId: string) {
+    return this._post.model.post.findFirst({
+      where: {
+        organizationId: orgId,
+        group,
+        integrationId,
+        deletedAt: null,
+        state: 'PUBLISHED',
+      },
+      select: {
+        id: true,
+        state: true,
+        publishDate: true,
+        integration: { select: { providerIdentifier: true } },
+      },
+    });
+  }
+
   async getPostById(id: string, org?: string) {
     const post = await this._post.model.post.findUnique({
       where: {

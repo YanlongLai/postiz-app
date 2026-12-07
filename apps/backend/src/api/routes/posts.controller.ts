@@ -300,9 +300,17 @@ export class PostsController {
     @Body('date') date: string,
     // 'update' is the safe default: clients that don't send an action must
     // never requeue (and thereby republish) a post by accident
-    @Body('action') action: 'schedule' | 'update' = 'update'
+    @Body('action') action: 'schedule' | 'update' = 'update',
+    // DappGo patch: only the literal boolean opts in to publishing again
+    @Body('republish') republish?: boolean
   ) {
-    return this._postsService.changeDate(org.id, id, date, action);
+    return this._postsService.changeDate(
+      org.id,
+      id,
+      date,
+      action,
+      republish === true
+    );
   }
 
   @Post('/separate-posts')

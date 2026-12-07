@@ -117,7 +117,9 @@ export class CreatePostDto {
   @IsNumber()
   inter?: number;
 
-  // no longer needed to publish an already-PUBLISHED post again, accepted and ignored
+  // DappGo patch: explicit opt-in to publish an already-PUBLISHED post again;
+  // without it a schedule/now save that targets a published post (by id or by
+  // its group) is rejected with a 400
   @IsOptional()
   @IsBoolean()
   republish?: boolean;

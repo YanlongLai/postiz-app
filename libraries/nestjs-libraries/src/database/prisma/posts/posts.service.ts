@@ -1308,6 +1308,71 @@ export class PostsService {
     return '';
   }
 
+  // DappGo patch (upstream removed this in 951cb5e4): a schedule-type save
+  // targeting an already-PUBLISHED post would publish it again to the
+  // platform, so it needs the explicit `republish` opt-in. The message doubles
+  // as the confirmation dialog for API/MCP automation.
+  private guardAgainstRepublish(
+    post: {
+      state: State;
+      publishDate: Date;
+      integration?: { providerIdentifier: string };
+    } | null,
+    source: 'createPost' | 'changeDate'
+  ) {
+    if (post?.state !== 'PUBLISHED') {
+      return;
+    }
+
+    const howToUpdate =
+      source === 'createPost' ? `use type 'update'` : `use action 'update'`;
+
+    throw new BadRequestException(
+      `This post was already published on ${dayjs
+        .utc(post.publishDate)
+        .format(
+          'YYYY-MM-DD HH:mm'
+        )} UTC. Saving it this way would publish it again to ${
+        post.integration?.providerIdentifier || 'the channel'
+      }. To edit without republishing, ${howToUpdate}. To intentionally publish again, pass republish: true.`
+    );
+  }
+
+  // Runs for the whole request before anything is written, so a refused
+  // request never leaves some of its channels saved. Covers a reused post id
+  // and a reused group (the group's rows of that channel are replaced by new
+  // rows, which carry no platform id and would be sent as a new post).
+  private async guardCreateAgainstRepublish(orgId: string, body: CreatePostDto) {
+    if (
+      (body.type !== 'schedule' && body.type !== 'now') ||
+      body.republish === true
+    ) {
+      return;
+    }
+
+    for (const post of body.posts || []) {
+      const ids = [
+        ...new Set((post.value || []).map((p) => p.id).filter(Boolean)),
+      ];
+      for (const id of ids) {
+        this.guardAgainstRepublish(
+          await this._postRepository.getPostById(id, orgId),
+          'createPost'
+        );
+      }
+      if (post.group && post.integration?.id) {
+        this.guardAgainstRepublish(
+          await this._postRepository.getPublishedPostOfGroup(
+            orgId,
+            post.group,
+            post.integration.id
+          ),
+          'createPost'
+        );
+      }
+    }
+  }
+
   async createPost(
     orgId: string,
     body: CreatePostDto,
@@ -1316,6 +1381,8 @@ export class PostsService {
   ): Promise<any[]> {
     const postList = [];
     const batchId = uuidv4();
+
+    await this.guardCreateAgainstRepublish(orgId, body);
 
     // an automation of another organization or platform is never attached,
     // and one that was deleted since the editor loaded the post is removed
@@ -1631,9 +1698,16 @@ export class PostsService {
     orgId: string,
     id: string,
     date: string,
-    action: 'schedule' | 'update' = 'schedule'
+    action: 'schedule' | 'update' = 'schedule',
+    republish = false
   ) {
     const getPostById = await this._postRepository.getPostById(id, orgId);
+
+    // DappGo patch: rescheduling clears the platform id and queues the post,
+    // so a published post is only rescheduled on an explicit republish.
+    if (action === 'schedule' && republish !== true) {
+      this.guardAgainstRepublish(getPostById, 'changeDate');
+    }
 
     // schedule: Set status to QUEUE and change date (reschedule the post)
     // update: Just change the date without changing the status
