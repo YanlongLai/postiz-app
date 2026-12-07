@@ -14,7 +14,6 @@ import {
 import { Integration, Organization } from '@prisma/client';
 import { NotificationService } from '@gitroom/nestjs-libraries/database/prisma/notifications/notification.service';
 import dayjs from 'dayjs';
-import { timer } from '@gitroom/helpers/utils/timer';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import {
   NotEnoughScopes,
@@ -461,8 +460,7 @@ export class IntegrationService {
   async checkAnalytics(
     org: Organization,
     integration: string,
-    date: string,
-    forceRefresh = false
+    date: string
   ): Promise<AnalyticsData[]> {
     // Days to load, missing or invalid on some public API calls (same default as the app)
     const days = Number(date) > 0 ? Number(date) : 7;
@@ -480,31 +478,13 @@ export class IntegrationService {
       getIntegration.providerIdentifier
     );
 
-    if (
-      dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) ||
-      forceRefresh
-    ) {
-      // Analytics is a read: a failed refresh must not flag the channel.
-      const data = await this._refreshIntegrationService.refresh(
-        getIntegration,
-        '',
-        false
+    // Analytics is a read: it never refreshes the token or writes to the
+    // channel. The refresh cron and the publish path are the only token writers.
+    if (dayjs(getIntegration?.tokenExpiration).isBefore(dayjs())) {
+      console.log(
+        `Analytics skipped for integration ${getIntegration.id}: token expired`
       );
-      if (!data) {
-        return [];
-      }
-
-      const { accessToken } = data;
-
-      if (accessToken) {
-        getIntegration.token = accessToken;
-
-        if (integrationProvider.refreshWait) {
-          await timer(10000);
-        }
-      } else {
-        return [];
-      }
+      return [];
     }
 
     const getIntegrationData = await ioRedis.get(
@@ -532,7 +512,9 @@ export class IntegrationService {
         return loadAnalytics;
       } catch (e) {
         if (e instanceof RefreshToken) {
-          return this.checkAnalytics(org, integration, date, true);
+          console.log(
+            `Analytics skipped for integration ${getIntegration.id}: provider rejected the token`
+          );
         }
       }
     }
