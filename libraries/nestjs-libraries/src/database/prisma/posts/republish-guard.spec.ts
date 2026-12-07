@@ -58,6 +58,7 @@ function setup(options: {
     // an empty save ends createPost right after the write
     createOrUpdatePost: jest.fn(async () => ({ posts: [] as any[] })),
     changeDate: jest.fn(async () => ({ id: 'changed' })),
+    changeState: jest.fn(async () => ({})),
   };
   const service = new PostsService(
     repo as any,
@@ -288,5 +289,57 @@ describe('PUT /posts/:id/date: rescheduling a published post', () => {
       'schedule'
     );
     expect(repo.changeDate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('PUT /public/v1/posts/:id/status: queueing a published post', () => {
+  it('refuses schedule without republish and changes nothing', async () => {
+    const { service, repo } = setup({ byId: { [published.id]: published } });
+
+    const change = service.changePostStatus('org', published.id, 'schedule');
+    await expect(change).rejects.toBeInstanceOf(BadRequestException);
+    await expect(change).rejects.toThrow(/already published on 2026-12-01 10:00 UTC/);
+    await expect(change).rejects.toThrow(/republish: true/);
+    expect(repo.changeState).not.toHaveBeenCalled();
+    expect(repo.changeDate).not.toHaveBeenCalled();
+    expect(service.startWorkflow).not.toHaveBeenCalled();
+  });
+
+  it('an explicit republish queues the post and drops the stored platform id', async () => {
+    const { service, repo } = setup({ byId: { [published.id]: published } });
+
+    await expect(
+      service.changePostStatus('org', published.id, 'schedule', true)
+    ).resolves.toEqual({ id: published.id, state: 'QUEUE' });
+    // the write that clears releaseId/releaseURL, publish date unchanged
+    expect(repo.changeDate).toHaveBeenCalledWith(
+      'org',
+      published.id,
+      '2026-12-01T10:00:00',
+      false,
+      'schedule'
+    );
+    expect(repo.changeState).not.toHaveBeenCalled();
+    expect(service.startWorkflow).toHaveBeenCalledTimes(1);
+  });
+
+  it('a published post can still be set back to a draft', async () => {
+    const { service, repo } = setup({ byId: { [published.id]: published } });
+
+    await service.changePostStatus('org', published.id, 'draft');
+    expect(repo.changeState).toHaveBeenCalledWith(published.id, 'DRAFT');
+    expect(repo.changeDate).not.toHaveBeenCalled();
+  });
+
+  it('a queued or draft post is scheduled without the flag, as before', async () => {
+    const draft = { ...queued, id: 'draft-post', state: 'DRAFT' };
+    const { service, repo } = setup({
+      byId: { [queued.id]: queued, [draft.id]: draft },
+    });
+
+    await service.changePostStatus('org', queued.id, 'schedule');
+    await service.changePostStatus('org', draft.id, 'schedule');
+    expect(repo.changeState).toHaveBeenCalledTimes(2);
+    expect(repo.changeDate).not.toHaveBeenCalled();
   });
 });

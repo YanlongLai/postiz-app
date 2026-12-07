@@ -1318,14 +1318,18 @@ export class PostsService {
       publishDate: Date;
       integration?: { providerIdentifier: string };
     } | null,
-    source: 'createPost' | 'changeDate'
+    source: 'createPost' | 'changeDate' | 'changeStatus'
   ) {
     if (post?.state !== 'PUBLISHED') {
       return;
     }
 
     const howToUpdate =
-      source === 'createPost' ? `use type 'update'` : `use action 'update'`;
+      source === 'createPost'
+        ? `use type 'update'`
+        : source === 'changeDate'
+        ? `use action 'update'`
+        : `leave its status as it is`;
 
     throw new BadRequestException(
       `This post was already published on ${dayjs
@@ -1672,7 +1676,8 @@ export class PostsService {
   async changePostStatus(
     orgId: string,
     id: string,
-    status: 'draft' | 'schedule'
+    status: 'draft' | 'schedule',
+    republish = false
   ) {
     const getPostById = await this._postRepository.getPostById(id, orgId);
     if (!getPostById) {
@@ -1680,7 +1685,27 @@ export class PostsService {
     }
 
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
-    await this._postRepository.changeState(id, state);
+    const published = getPostById.state === 'PUBLISHED';
+    // DappGo patch: queueing a published post is a republish and needs the
+    // explicit opt-in, like POST /posts and the date change.
+    if (status === 'schedule' && republish !== true) {
+      this.guardAgainstRepublish(getPostById, 'changeStatus');
+    }
+
+    if (status === 'schedule' && published) {
+      // An explicit republish has to drop the stored platform id, otherwise
+      // the publish activity answers with the old publication and sends
+      // nothing. Same write as the calendar reschedule, date unchanged.
+      await this._postRepository.changeDate(
+        orgId,
+        id,
+        dayjs.utc(getPostById.publishDate).format('YYYY-MM-DDTHH:mm:ss'),
+        false,
+        'schedule'
+      );
+    } else {
+      await this._postRepository.changeState(id, state);
+    }
 
     try {
       await this.startWorkflow(
