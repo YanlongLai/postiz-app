@@ -155,7 +155,7 @@ describe('receipt activity persistence plumbing', () => {
     };
     const activity = new PostActivity(
       {
-        getStoryFrameReceipts: async () => ({ receipts: [] }),
+        getStoryFrameReceipts: async () => ({ receipts: [] as unknown[] }),
         recordStoryFrameReceipt,
       } as any,
       null!,

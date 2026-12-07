@@ -713,8 +713,8 @@ export class PostsRepository {
     const published = {
       OR: [
         { state: State.PUBLISHED },
-        { releaseId: { not: null, notIn: ['', 'missing'] } },
-        { releaseURL: { not: null, notIn: [''] } },
+        { releaseId: { not: null as string | null, notIn: ['', 'missing'] } },
+        { releaseURL: { not: null as string | null, notIn: [''] } },
       ],
     };
 

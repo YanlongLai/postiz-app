@@ -77,6 +77,11 @@ describe('authenticated private receipt route', () => {
       null!,
       null!,
       null!,
+      null!,
+      // services upstream added after the fork base, unused here
+      null!,
+      null!,
+      null!,
       null!
     );
     expect(
@@ -109,6 +114,11 @@ describe('authenticated private receipt route', () => {
       null!,
       { getStoryFrameReceipts } as any,
       null!,
+      null!,
+      null!,
+      null!,
+      null!,
+      // services upstream added after the fork base, unused here
       null!,
       null!,
       null!,

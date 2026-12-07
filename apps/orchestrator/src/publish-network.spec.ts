@@ -1,5 +1,9 @@
-import * as dns from 'node:dns';
-import * as net from 'node:net';
+import * as nodeDns from 'node:dns';
+import * as nodeNet from 'node:net';
+
+// The pinned @types/node (18) predates these Node 20+ getters and setters.
+const dns = nodeDns as any;
+const net = nodeNet as any;
 
 describe('worker network startup', () => {
   it('retains IPv4-first ordering and gives each family attempt one second', () => {

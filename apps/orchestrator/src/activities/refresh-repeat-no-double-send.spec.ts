@@ -97,7 +97,7 @@ function setup(options: {
     recordStoryFrameReceipt: jest.fn(),
   };
   const finalize = jest.fn();
-  const findRecentPublication = jest.fn(async () => {
+  const findRecentPublication = jest.fn(async (..._args: any[]) => {
     if (lookup === 'fails') throw new Error('listing unavailable');
     return lookup === 'found'
       ? {
@@ -137,10 +137,10 @@ function setup(options: {
   const pending = {
     __publicationPost: {
       id: 'post',
-      intervalInDays: null,
+      intervalInDays: null as number | null,
       state: 'QUEUE',
-      releaseId: null,
-      releaseURL: null,
+      releaseId: null as string | null,
+      releaseURL: null as string | null,
     },
   };
   const marker = () => JSON.parse(row.settings).publishAttemptUncertainAt;
@@ -304,11 +304,11 @@ describe('no double send after a token refresh (refreshAndRepeat + reconcile)', 
   });
 });
 
-describe('re-scheduling an already published post (upstream 951cb5e4 removed the API guard)', () => {
-  // POST /posts with the id of a published post puts the row back to QUEUE and
-  // keeps its releaseId (createOrUpdatePost never clears it). The API answers
-  // 200; the only thing between that request and a second publication is the
-  // persisted-receipt guard of the activity.
+describe('a re-queued published post reaches the activity (second line behind the API guard)', () => {
+  // The API refuses these requests again (republish-guard.spec.ts). Paths that
+  // still re-queue a published row without clearing its releaseId - an
+  // explicit republish aside - end here: the persisted-receipt guard of the
+  // activity answers with the stored platform id instead of sending.
   it.each(['postSocial', 'postSocialPending'])(
     '%s: a re-queued row that still carries its platform id is not sent again',
     async (method) => {
@@ -352,10 +352,10 @@ describe('re-scheduling an already published post (upstream 951cb5e4 removed the
   );
 
   it('NOT guarded here: a row whose platform id was cleared publishes again', async () => {
-    // The calendar's "reschedule" (changeDate action=schedule) clears
-    // releaseId/releaseURL on purpose, and a request that reuses only the
-    // group creates new rows. Both look like a new post to the activity, so
-    // the dedupe ledger of the callers has to refuse them.
+    // An explicit republish (changeDate action=schedule with republish, or a
+    // group reuse with republish) clears the id or creates new rows on
+    // purpose. To the activity that is a new post; only the API guard and the
+    // callers' dedupe ledger stand in front of it.
     const row = {
       id: 'post',
       state: 'QUEUE',

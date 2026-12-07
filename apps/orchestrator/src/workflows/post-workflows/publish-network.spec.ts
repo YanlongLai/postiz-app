@@ -76,7 +76,7 @@ describe.each([postWorkflowV112, postWorkflowV113])(
     });
 
     it('never republishes the root when the provider rejects a reply', async () => {
-      const failure = new ActivityFailure('activity failed') as any;
+      const failure = new (ActivityFailure as any)('activity failed');
       failure.cause = new BadBody(
         'threads',
         '{}',
