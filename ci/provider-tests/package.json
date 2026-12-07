@@ -3,7 +3,7 @@
   "private": true,
   "description": "Minimal, exact-pinned dependency set for the Gitea provider-test job. Versions match the monorepo lockfile; no monorepo install or build.",
   "scripts": {
-    "generate": "prisma generate --schema ../../libraries/nestjs-libraries/src/database/prisma/schema.prisma",
+    "generate": "node generate-prisma.js",
     "test": "jest -c jest.config.js --ci --coverage=false"
   },
   "dependencies": {
