@@ -337,8 +337,7 @@ export class PostsService {
   async checkPostAnalytics(
     orgId: string,
     postId: string,
-    date: number,
-    forceRefresh = false
+    date: number
   ): Promise<AnalyticsData[] | { missing: true }> {
     const post = await this._postRepository.getPostById(postId, orgId);
     if (!post || !post.releaseId) {
@@ -359,29 +358,13 @@ export class PostsService {
 
     const getIntegration = post.integration!;
 
-    if (
-      dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) ||
-      forceRefresh
-    ) {
-      const data = await this._refreshIntegrationService.refresh(
-        getIntegration
+    // Analytics is a read: it never refreshes the token or writes to the
+    // channel. The refresh cron and the publish path are the only token writers.
+    if (dayjs(getIntegration?.tokenExpiration).isBefore(dayjs())) {
+      console.log(
+        `Post analytics skipped for integration ${getIntegration.id}: token expired`
       );
-      if (!data) {
-        return [];
-      }
-
-      const { accessToken } = data;
-
-      if (accessToken) {
-        getIntegration.token = accessToken;
-
-        if (integrationProvider.refreshWait) {
-          await timer(10000);
-        }
-      } else {
-        await this._integrationService.disconnectChannel(orgId, getIntegration);
-        return [];
-      }
+      return [];
     }
 
     // const getIntegrationData = await ioRedis.get(
@@ -410,9 +393,11 @@ export class PostsService {
       );
       return loadAnalytics;
     } catch (e) {
-      // Retry once with a refreshed token
-      if (e instanceof RefreshToken && !forceRefresh) {
-        return this.checkPostAnalytics(orgId, postId, date, true);
+      if (e instanceof RefreshToken) {
+        console.log(
+          `Post analytics skipped for integration ${getIntegration.id}: provider rejected the token`
+        );
+        return [];
       }
       console.log(e);
     }

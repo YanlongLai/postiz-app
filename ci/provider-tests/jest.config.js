@@ -1,4 +1,5 @@
-// Standalone ts-jest config for the social-provider unit tests, so CI does not
+// Standalone ts-jest config for the social-provider, token-refresh and
+// analytics unit tests, so CI does not
 // need the Nx workspace (@nx/jest) or a full monorepo install. Dependencies
 // come from this folder's exact-pinned package.json.
 const path = require('path');
@@ -25,6 +26,13 @@ module.exports = {
   },
   testMatch: [
     '<rootDir>/libraries/nestjs-libraries/src/integrations/social/*.(spec|test).ts',
+    '<rootDir>/libraries/nestjs-libraries/src/integrations/*.(spec|test).ts',
+    '<rootDir>/libraries/nestjs-libraries/src/database/prisma/integrations/*.(spec|test).ts',
+    '<rootDir>/libraries/nestjs-libraries/src/database/prisma/posts/*.(spec|test).ts',
   ],
-  testPathIgnorePatterns: ['/node_modules/'],
+  testPathIgnorePatterns: [
+    '/node_modules/',
+    // Needs packages this lane does not install (twitter-text, @sentry/nestjs)
+    '/database/prisma/posts/story-frame-receipts\\.spec\\.ts$',
+  ],
 };
