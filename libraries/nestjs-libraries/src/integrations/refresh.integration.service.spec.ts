@@ -122,6 +122,40 @@ describe('RefreshIntegrationService', () => {
     expect(database.informAboutRefreshError).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      'an expired pair',
+      { token: 'other-token', refreshToken: 'other-refresh', tokenExpiration: new Date(Date.now() - 1000) },
+    ],
+    [
+      'the same access token it already holds',
+      { token: 'old-token', refreshToken: 'other-refresh', tokenExpiration: new Date(Date.now() + 3_600_000) },
+    ],
+    [
+      'the same refresh token it already sent',
+      { token: 'other-token', refreshToken: 'old-refresh', tokenExpiration: new Date(Date.now() + 3_600_000) },
+    ],
+    [
+      'another account',
+      { internalId: 'other-channel', token: 'other-token', refreshToken: 'other-refresh', tokenExpiration: new Date(Date.now() + 3_600_000) },
+    ],
+  ])('does not reuse %s and flags the channel', async (_name, stored) => {
+    provider.refreshToken.mockRejectedValue(new Error('invalid_grant'));
+    database.getIntegrationById.mockResolvedValue({
+      ...integration,
+      refreshNeeded: false,
+      inBetweenSteps: false,
+      deletedAt: null,
+      ...stored,
+    });
+
+    expect(await service.refresh(integration)).toBe(false);
+
+    expect(database.getIntegrationById).toHaveBeenCalledTimes(3);
+    expect(database.refreshNeeded).toHaveBeenCalledWith('org', 'integration');
+    expect(database.createOrUpdateIntegration).not.toHaveBeenCalled();
+  });
+
   it('a second concurrent TikTok refresh reuses the tokens the first one stored', async () => {
     // TikTok issues a new refresh token on every refresh and revokes the old
     // one at once. Both flows read the channel before either refreshed, so

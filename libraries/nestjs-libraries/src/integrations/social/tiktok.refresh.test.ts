@@ -139,6 +139,28 @@ describe('TikTok token refresh keeps the new tokens', () => {
       expect(error).toHaveBeenCalled();
     });
 
+    it('does not retry a rate-limited profile lookup during a refresh', async () => {
+      global.fetch = jest
+        .fn()
+        .mockResolvedValueOnce(response(tokenResponse))
+        .mockImplementation(async () =>
+          response({ code: 40100, message: 'Rate limit' }, 429)
+        ) as any;
+
+      const started = Date.now();
+      const result = await new TiktokBusinessProvider().refreshToken(
+        'old-business-refresh'
+      );
+
+      expect(result).toMatchObject({
+        accessToken: 'new-business-access',
+        refreshToken: 'new-business-refresh',
+      });
+      // One token call, one profile call, no 5 s retry waits.
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      expect(Date.now() - started).toBeLessThan(1000);
+    });
+
     it('still throws when the refresh itself is rejected', async () => {
       global.fetch = jest.fn().mockResolvedValueOnce(
         response({ code: 40102, message: 'refresh token expired', data: {} })
