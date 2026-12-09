@@ -347,7 +347,13 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       refresh_token: refreshToken,
     };
 
-    const { access_token, refresh_token, ...all } = await (
+    const {
+      access_token,
+      refresh_token,
+      open_id: tokenOpenId,
+      error,
+      error_description,
+    } = await (
       await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -357,33 +363,62 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       })
     ).json();
 
-    const {
-      data: {
-        user: { avatar_url, display_name, open_id, username },
-      },
-    } = await (
-      await fetch(
-        `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(
-          this.scopes
-        )}`,
-        {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${access_token}`,
-          },
-        }
-      )
-    ).json();
+    if (!access_token || !refresh_token) {
+      throw new Error(
+        `TikTok token refresh failed: ${
+          error || 'no token returned'
+        }${error_description ? ` (${error_description})` : ''}`
+      );
+    }
 
-    return {
+    // From here on TikTok has already revoked the refresh token we sent: the
+    // new pair must reach the caller, which stores it, even if the profile
+    // lookup below fails. Callers only persist the tokens; the channel keeps
+    // its stored name and picture.
+    const tokens = {
       refreshToken: refresh_token,
       expiresIn: dayjs().add(23, 'hours').unix() - dayjs().unix(),
       accessToken: access_token,
-      id: open_id.replace(/-/g, ''),
-      name: display_name,
-      picture: avatar_url || '',
-      username: username || display_name,
     };
+    try {
+      const {
+        data: {
+          user: { avatar_url, display_name, open_id, username },
+        },
+      } = await (
+        await fetch(
+          `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(
+            this.scopes
+          )}`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${access_token}`,
+            },
+          }
+        )
+      ).json();
+
+      return {
+        ...tokens,
+        id: open_id.replace(/-/g, ''),
+        name: display_name,
+        picture: avatar_url || '',
+        username: username || display_name,
+      };
+    } catch (err: any) {
+      console.error(
+        'TikTok profile lookup failed after a token refresh; keeping the new tokens',
+        err?.message || err
+      );
+      return {
+        ...tokens,
+        id: String(tokenOpenId || '').replace(/-/g, ''),
+        name: '',
+        picture: '',
+        username: '',
+      };
+    }
   }
 
   async generateAuthUrl() {

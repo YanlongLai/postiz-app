@@ -328,8 +328,18 @@ export class TiktokBusinessProvider
 
     const { access_token, refresh_token, open_id } = response.data;
 
-    const { display_name, profile_image, username } =
-      await this.fetchUserInformation(access_token, open_id);
+    // TikTok has already revoked the refresh token we sent: the new pair must
+    // reach the caller, which stores it, even if the profile lookup fails.
+    // Callers only persist the tokens; the channel keeps its stored profile.
+    let profile = { display_name: '', profile_image: '', username: '' };
+    try {
+      profile = await this.fetchUserInformation(access_token, open_id);
+    } catch (err: any) {
+      console.error(
+        'TikTok Business profile lookup failed after a token refresh; keeping the new tokens',
+        err?.message || err
+      );
+    }
 
     return {
       refreshToken: refresh_token,
@@ -338,9 +348,9 @@ export class TiktokBusinessProvider
       // open_id is stored verbatim: it doubles as the business_id parameter of
       // every Business API call, so it must not be normalized.
       id: open_id,
-      name: display_name,
-      picture: profile_image || '',
-      username: username,
+      name: profile.display_name,
+      picture: profile.profile_image || '',
+      username: profile.username,
     };
   }
 
