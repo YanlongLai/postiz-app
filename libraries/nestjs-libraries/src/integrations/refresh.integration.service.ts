@@ -117,9 +117,11 @@ export class RefreshIntegrationService {
 
     if (!refresh || !refresh.accessToken) {
       // Two flows can refresh the same channel at once (two posts, a post and
-      // analytics). A provider that replaces the refresh token on every refresh
-      // rejects the second one while the first is still storing its tokens:
-      // wait for them and reuse them instead of flagging the channel.
+      // analytics). A provider that replaces the refresh token on every
+      // refresh (TikTok: the old refresh token stops working as soon as a new
+      // one is issued) rejects the second one while the first is still
+      // storing its tokens: wait for them and reuse them instead of flagging
+      // the channel. Ported from upstream gitroomhq/postiz-app 878636e8.
       for (let attempt = 0; attempt < 3; attempt++) {
         const stored = await this._integrationService.getIntegrationById(
           integration.organizationId,
@@ -161,10 +163,7 @@ export class RefreshIntegrationService {
 
       console.error(
         `Could not refresh ${integration.providerIdentifier} integration ${integration.id}`,
-        refreshError?.response?.data ||
-          refreshError?.message ||
-          refreshError ||
-          'no access token returned'
+        refreshError?.message || refreshError || 'no access token returned'
       );
 
       // informAboutRefreshError (with the failure cause) already notifies
