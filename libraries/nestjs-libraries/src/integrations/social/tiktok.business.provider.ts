@@ -255,7 +255,14 @@ export class TiktokBusinessProvider
   // Every Business API endpoint (except OAuth) authenticates with the
   // `Access-Token` header and wraps the payload in {code, message, data} -
   // errors come back as HTTP 200 with a non-zero code.
-  private async fetchUserInformation(accessToken: string, businessId: string) {
+  // noRetry: during a token refresh, fail at once instead of retrying 429/500
+  // for up to 15 s. The new tokens are kept either way, and a concurrent
+  // refresh of the same channel only waits about 3 s for them to be stored.
+  private async fetchUserInformation(
+    accessToken: string,
+    businessId: string,
+    noRetry = false
+  ) {
     const information = await (
       await this.fetch(
         `${this.baseUrl}/business/get/?business_id=${encodeURIComponent(
@@ -268,7 +275,10 @@ export class TiktokBusinessProvider
           headers: {
             'Access-Token': accessToken,
           },
-        }
+        },
+        '',
+        // SocialAbstract.fetch stops retrying once totalRetries > 2.
+        noRetry ? 3 : 0
       )
     ).json();
 
@@ -333,7 +343,7 @@ export class TiktokBusinessProvider
     // Callers only persist the tokens; the channel keeps its stored profile.
     let profile = { display_name: '', profile_image: '', username: '' };
     try {
-      profile = await this.fetchUserInformation(access_token, open_id);
+      profile = await this.fetchUserInformation(access_token, open_id, true);
     } catch (err: any) {
       console.error(
         'TikTok Business profile lookup failed after a token refresh; keeping the new tokens',
