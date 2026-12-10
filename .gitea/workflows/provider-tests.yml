@@ -24,7 +24,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Social provider unit tests
+      - name: Provider and orchestrator activity unit tests
         working-directory: ci/provider-tests
         run: |
           set -Eeuo pipefail

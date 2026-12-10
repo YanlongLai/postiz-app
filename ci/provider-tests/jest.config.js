@@ -33,6 +33,9 @@ module.exports = {
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/posts/*.(spec|test).ts',
     // Publish-path activities (2026-12-09): before this, green CI said nothing
     // about apps/orchestrator, which only ran locally.
+    // post.activity.ts imports nestjs-temporal-core, which loads @nestjs/core and
+    // @temporalio/{client,common,worker,workflow} at import time: those pins in
+    // package.json are needed even though no spec imports them directly.
     '<rootDir>/apps/orchestrator/src/activities/*.(spec|test).ts',
   ],
   testPathIgnorePatterns: [
