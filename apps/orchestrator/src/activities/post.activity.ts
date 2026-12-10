@@ -52,6 +52,36 @@ type PublicationPost = Pick<
   'id' | 'intervalInDays' | 'state' | 'releaseId' | 'releaseURL'
 >;
 
+// Instagram answers some media failures with "please try again": it could not
+// fetch or create one carousel child, and the same file works minutes later
+// (DappGo EN lost ~1-3 posts a week this way). These come from postPending's
+// container creation, before media_publish, so nothing is visible yet; a retry
+// still first asks Instagram whether the post exists. Session, block, auth
+// and every other error keep failing immediately, as before.
+export const INSTAGRAM_TRANSIENT_MEDIA_ERRORS = [
+  'Failed to create media, please try again',
+  'Media fetch failed, please try again',
+  'Timeout downloading media, please try again',
+];
+// At most 2 retries, 3 minutes apart. A retry that would end the wait past
+// INSTAGRAM_MEDIA_RETRY_BUDGET_MS after the publish step began is skipped, so even
+// a workflow version with a 10-minute postSocialPending limit keeps room for
+// the create itself (the live versions allow 30 minutes).
+export const INSTAGRAM_MEDIA_RETRY_DELAYS_MS = [3 * 60 * 1000, 3 * 60 * 1000];
+export const INSTAGRAM_MEDIA_RETRY_BUDGET_MS = 6.5 * 60 * 1000;
+const INSTAGRAM_PROVIDERS = ['instagram', 'instagram-standalone'];
+
+export function isInstagramTransientMediaError(
+  providerIdentifier: string,
+  err: unknown
+) {
+  return (
+    INSTAGRAM_PROVIDERS.includes(providerIdentifier) &&
+    err instanceof BadBody &&
+    INSTAGRAM_TRANSIENT_MEDIA_ERRORS.includes(err.message)
+  );
+}
+
 // Drops fields the workflow and downstream activities never read — biggest wins are `error` (grows per retry) and `childrenPost` (Prisma side-loads it on every recursive row).
 function slimPost(post: any) {
   if (!post) return post;
@@ -491,24 +521,33 @@ export class PostActivity {
     );
 
     setHeartbeatDetails(`${integration.providerIdentifier}: publish`);
-    const postNow = await this.publishWithReconciliation(
+    // Only the pending path is retried: postPending creates invisible
+    // containers, while the blocking post() of old workflow versions publishes
+    // inside this activity and must never run twice.
+    const postNow = await this.withInstagramMediaRetry(
       integration,
-      posts,
       mappedPosts,
-      async () =>
-        allowPending && getIntegration.postPending
-          ? getIntegration.postPending(
-              integration.internalId,
-              integration.token,
-              mappedPosts,
-              integration
-            )
-          : getIntegration.post(
-              integration.internalId,
-              integration.token,
-              mappedPosts,
-              integration
-            )
+      allowPending && !!getIntegration.postPending,
+      () =>
+        this.publishWithReconciliation(
+          integration,
+          posts,
+          mappedPosts,
+          async () =>
+            allowPending && getIntegration.postPending
+              ? getIntegration.postPending(
+                  integration.internalId,
+                  integration.token,
+                  mappedPosts,
+                  integration
+                )
+              : getIntegration.post(
+                  integration.internalId,
+                  integration.token,
+                  mappedPosts,
+                  integration
+                )
+        )
     );
 
     // The post is already published at this point: the streak is best-effort,
@@ -535,6 +574,73 @@ export class PostActivity {
     }
 
     return postNow;
+  }
+
+  // Bounded retry of an Instagram "please try again" media failure (see
+  // INSTAGRAM_TRANSIENT_MEDIA_ERRORS). Before each retry it reads the account's
+  // recent media: a post that exists is returned as published, and a failed
+  // read ends the retries with the original error - never a blind second create.
+  private async withInstagramMediaRetry(
+    integration: Integration,
+    mappedPosts: PostDetails[],
+    pendingPath: boolean,
+    publish: () => Promise<PostResponse[]>
+  ): Promise<PostResponse[]> {
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    const startedAt = Date.now();
+    const since = new Date(startedAt - 5 * 60 * 1000);
+    for (let retry = 0; ; retry += 1) {
+      try {
+        return await publish();
+      } catch (err) {
+        if (
+          !pendingPath ||
+          retry >= INSTAGRAM_MEDIA_RETRY_DELAYS_MS.length ||
+          Date.now() - startedAt + INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry] >
+            INSTAGRAM_MEDIA_RETRY_BUDGET_MS ||
+          !isInstagramTransientMediaError(
+            integration.providerIdentifier,
+            err
+          ) ||
+          !provider.findRecentPublication
+        ) {
+          throw err;
+        }
+        setHeartbeatDetails(
+          `${integration.providerIdentifier}: media retry ${retry + 1} after "${
+            (err as Error).message
+          }"`
+        );
+        await timer(INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry]);
+        const found: { post: PostDetails; recent: PostResponse }[] = [];
+        try {
+          for (const post of mappedPosts) {
+            const recent = await provider.findRecentPublication(
+              integration,
+              integration.token,
+              post,
+              since
+            );
+            if (recent) found.push({ post, recent });
+          }
+        } catch {
+          throw err;
+        }
+        if (found.length && found.length === mappedPosts.length) {
+          for (const { post, recent } of found) {
+            await this._postService.updatePost(
+              post.id,
+              recent.postId,
+              recent.releaseURL
+            );
+          }
+          return found.map(({ recent }) => recent);
+        }
+        if (found.length) throw err;
+      }
+    }
   }
 
   private reconciliationEnabled(provider: SocialProvider, post: PostDetails) {
