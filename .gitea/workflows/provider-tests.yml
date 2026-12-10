@@ -2,7 +2,8 @@ name: gitea-postiz-provider-tests
 
 # Light lane only (runs-on: dappgo-ci). No monorepo install or build: the job
 # installs the exact-pinned set in ci/provider-tests and runs the
-# social-provider unit tests with a standalone ts-jest config.
+# social-provider and orchestrator activity unit tests with a standalone
+# ts-jest config.
 on:
   push:
     # Every branch: GitHub PR branches reach Gitea through the mirror, so this
