@@ -1,15 +1,20 @@
 {
   "name": "postiz-provider-tests",
   "private": true,
-  "description": "Minimal, exact-pinned dependency set for the Gitea provider-test job. Versions match the monorepo lockfile; no monorepo install or build.",
+  "description": "Minimal, exact-pinned dependency set for the Gitea provider and orchestrator activity test job. Versions match the monorepo lockfile; no monorepo install or build.",
   "scripts": {
     "generate": "node generate-prisma.js",
     "test": "jest -c jest.config.js --ci --coverage=false"
   },
   "dependencies": {
     "@nestjs/common": "11.1.21",
+    "@nestjs/core": "11.1.21",
     "@prisma/client": "6.5.0",
     "@temporalio/activity": "1.15.0",
+    "@temporalio/client": "1.15.0",
+    "@temporalio/common": "1.15.0",
+    "@temporalio/worker": "1.15.0",
+    "@temporalio/workflow": "1.15.0",
     "axios": "1.19.0",
     "class-transformer": "0.5.1",
     "class-validator": "0.14.4",
@@ -18,6 +23,7 @@
     "image-to-pdf": "3.0.2",
     "lodash": "4.17.23",
     "mime-types": "2.1.35",
+    "nestjs-temporal-core": "3.2.3",
     "parse5": "6.0.1",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2",
