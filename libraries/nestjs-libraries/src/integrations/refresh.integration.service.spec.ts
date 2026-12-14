@@ -289,14 +289,21 @@ describe('RefreshIntegrationService', () => {
     warn.mockRestore();
   });
 
-  it('in the refresh cycle a passing provider error is thrown for a retry and never flags the channel', async () => {
-    provider.refreshToken.mockRejectedValue(new Error('Request failed with status code 503'));
+  it.each([
+    ['a Google 503', new Error('Request failed with status code 503')],
+    // the server's own OAuth app credentials are wrong: never flag every user's channel
+    ['invalid_client', Object.assign(new Error('Request failed with status code 401'), { response: { data: { error: 'invalid_client' } } })],
+  ])('in the refresh cycle %s is thrown for a retry and never flags the channel', async (_name, error) => {
+    provider.refreshToken.mockRejectedValue(error);
     await expect(service.refresh(integration, '', { cycle: true })).rejects.toThrow('will retry');
     expect(database.refreshNeeded).not.toHaveBeenCalled();
     expect(database.informAboutRefreshError).not.toHaveBeenCalled();
   });
 
   it.each([
+    ['Threads RefreshToken failure', Object.assign(new Error('Threads access token expired'), { type: 'refresh_token' })],
+    ['a Disconnect failure', Object.assign(new Error('daily cap'), { type: 'disconnect' })],
+    ['Meta code 190 in the failure details', Object.assign(new Error('Unknown Error'), { details: [{ json: '{"error":{"type":"OAuthException","code":190}}' }] })],
     ['invalid_grant message', Object.assign(new Error('invalid_grant'), {})],
     ['invalid_grant body', Object.assign(new Error('Request failed with status code 400'), { response: { data: { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' } } })],
   ])('in the refresh cycle a definitive OAuth answer (%s) still flags the channel', async (_name, error) => {

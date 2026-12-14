@@ -12,19 +12,26 @@ import {
 import { TemporalService } from 'nestjs-temporal-core';
 import { timer } from '@gitroom/helpers/utils/timer';
 
-// OAuth answers that mean the refresh token itself is no longer usable: only
-// these flag a channel from the refresh cycle.
+// Answers that mean the channel's token can no longer be refreshed: only these
+// flag a channel from the refresh cycle. A provider's own RefreshToken or
+// Disconnect failure (Threads: "Error validating access token"), Google's
+// invalid_grant / unauthorized_client, Meta's OAuthException code 190.
+// invalid_client is NOT here: it means the server's own OAuth app credentials
+// are wrong, which must not flag every user's channel.
 const DEFINITIVE_REFRESH_ERROR =
-  /invalid_grant|unauthorized_client|invalid_client|token (?:has been )?(?:expired or )?revoked|refresh token (?:is )?(?:invalid|expired)/i;
+  /invalid_grant|unauthorized_client|token (?:has been )?(?:expired or )?revoked|refresh token (?:is )?(?:invalid|expired)|Error validating access token|has not authorized application|OAuthException|"code"\s*:\s*190\b/i;
 export const isDefinitiveRefreshError = (err: any) =>
+  err?.type === 'refresh_token' ||
+  err?.type === 'disconnect' ||
   DEFINITIVE_REFRESH_ERROR.test(
     [
       err?.message,
       err?.response?.data?.error,
       err?.response?.data?.error_description,
       typeof err?.response?.data === 'string' ? err.response.data : '',
+      ...(Array.isArray(err?.details) ? err.details.map((d: any) => d?.json || '') : []),
     ]
-      .filter(Boolean)
+      .filter((part) => typeof part === 'string' && part)
       .join(' ')
   );
 
