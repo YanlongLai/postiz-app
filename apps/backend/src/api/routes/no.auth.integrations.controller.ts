@@ -145,10 +145,13 @@ export class NoAuthIntegrationsController {
             // token and lifetime from the OAuth exchange that just happened:
             // without them a reconnected channel was stored with an empty
             // refresh token and a far-future expiry, so it published for about
-            // an hour and then needed another reconnect.
+            // an hour and then needed another reconnect. Never fall back to
+            // body.refresh: it is the channel's internal id from the
+            // reconnect URL (?refresh=<internalId>), not a refresh token, and
+            // storing it would make the next refresh fail with invalid_grant.
             return res({
               ...newAuth,
-              refreshToken: auth.refreshToken || body.refresh,
+              refreshToken: auth.refreshToken || '',
               expiresIn: auth.expiresIn,
             });
           } catch (err: any) {
