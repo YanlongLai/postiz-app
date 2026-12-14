@@ -69,6 +69,12 @@ describe('post analytics never refreshes or writes to the channel', () => {
       setBetweenRefreshSteps: jest.fn(),
     };
     refresh = { refresh: jest.fn(), setBetweenSteps: jest.fn() };
+    // v2.26.1 adds period totals to every analytics result; a read helper,
+    // not a write, so it stays out of noWrites().
+    Object.defineProperty(integrations, 'withPeriodTotals', {
+      enumerable: false,
+      value: (data: any) => data,
+    });
     posts = {
       getPostById: jest.fn(async () => ({
         id: 'post',
@@ -151,7 +157,9 @@ describe('post analytics never refreshes or writes to the channel', () => {
       'channel',
       'stored-token',
       'release',
-      7
+      7,
+      // v2.26.1 also passes the stored channel
+      expect.objectContaining({ id: 'integration', token: 'stored-token' })
     );
     noWrites();
   });

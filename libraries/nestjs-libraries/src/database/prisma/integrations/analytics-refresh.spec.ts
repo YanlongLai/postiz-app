@@ -126,8 +126,9 @@ describe('channel analytics never refreshes or writes to the channel', () => {
   it('loads analytics with the stored token when it is valid', async () => {
     provider.analytics.mockResolvedValue(analytics);
 
+    // v2.26.1 adds a period total to each metric
     expect(await service.checkAnalytics(org, 'integration', '7')).toEqual(
-      analytics
+      analytics.map((metric: any) => expect.objectContaining(metric))
     );
 
     expect(provider.analytics).toHaveBeenCalledWith('channel', 'stored-token', 7);

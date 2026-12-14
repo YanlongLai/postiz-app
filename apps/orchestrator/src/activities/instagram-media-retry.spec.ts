@@ -92,7 +92,10 @@ function setup(Provider: any = InstagramProvider) {
     service as any,
     null!,
     { getSocialIntegration: () => provider } as any,
-    { getIntegrationById: async () => integration } as any,
+    {
+      getIntegrationById: async () => integration,
+      decryptTokens: async (value: any) => value,
+    } as any,
     null!,
     null!,
     null!,

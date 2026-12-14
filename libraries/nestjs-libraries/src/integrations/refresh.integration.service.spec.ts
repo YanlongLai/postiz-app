@@ -113,7 +113,7 @@ describe('RefreshIntegrationService', () => {
     expect(await service.refresh(integration)).toEqual(refreshed);
 
     expect(database.createOrUpdateIntegration).toHaveBeenCalledTimes(1);
-    expect(database.createOrUpdateIntegration.mock.calls[0].slice(8)).toEqual([
+    expect(database.createOrUpdateIntegration.mock.calls[0].slice(8, 11)).toEqual([
       'new-token',
       'new-refresh',
       3600,
