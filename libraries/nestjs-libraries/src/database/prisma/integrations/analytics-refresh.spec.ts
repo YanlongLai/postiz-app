@@ -1,6 +1,6 @@
-// Channel analytics is a read: it never refreshes a token and never writes to
-// the channel (the post workflow skips channels flagged refreshNeeded). The
-// refresh cron and the publish path are the only token writers.
+// Channel analytics is a read: it never flags the channel or notifies (the post
+// workflow skips channels flagged refreshNeeded). An expired token is only
+// renewed through RefreshIntegrationService.refreshForRead, which does neither.
 jest.mock('@gitroom/nestjs-libraries/integrations/integration.manager', () => ({
   IntegrationManager: class {},
 }));
@@ -39,11 +39,15 @@ const analytics = [
   { label: 'Views', percentageChange: 0, data: [{ total: '1', date: 'today' }] },
 ];
 
-describe('channel analytics never refreshes or writes to the channel', () => {
+describe('channel analytics never flags or notifies about the channel', () => {
   let provider: { refreshToken: jest.Mock; analytics: jest.Mock };
   let repository: Record<string, jest.Mock>;
   let notifications: { inAppNotification: jest.Mock };
-  let refresh: { refresh: jest.Mock; setBetweenSteps: jest.Mock };
+  let refresh: {
+    refresh: jest.Mock;
+    setBetweenSteps: jest.Mock;
+    refreshForRead: jest.Mock;
+  };
   let service: IntegrationService;
   let tokenExpiration: Date;
   let log: jest.SpyInstance;
@@ -71,7 +75,11 @@ describe('channel analytics never refreshes or writes to the channel', () => {
       setBetweenRefreshSteps: jest.fn(),
     };
     notifications = { inAppNotification: jest.fn() };
-    refresh = { refresh: jest.fn(), setBetweenSteps: jest.fn() };
+    refresh = {
+      refresh: jest.fn(),
+      setBetweenSteps: jest.fn(),
+      refreshForRead: jest.fn(async () => false as const),
+    };
     service = new IntegrationService(
       repository as any,
       null!,
@@ -95,17 +103,39 @@ describe('channel analytics never refreshes or writes to the channel', () => {
     expect(notifications.inAppNotification).not.toHaveBeenCalled();
   };
 
-  it('returns no data for an expired token, without calling the provider', async () => {
+  it('returns no data for an expired token that cannot be renewed, without calling the provider', async () => {
     tokenExpiration = new Date(Date.now() - HOUR);
 
     expect(await service.checkAnalytics(org, 'integration', '7')).toEqual([]);
 
+    expect(refresh.refreshForRead).toHaveBeenCalledTimes(1);
     expect(provider.analytics).not.toHaveBeenCalled();
     noWrites();
     expect(log).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledWith(
       'Analytics skipped for integration integration: token expired'
     );
+  });
+
+  it('renews an expired token for the read and loads analytics with it', async () => {
+    tokenExpiration = new Date(Date.now() - HOUR);
+    refresh.refreshForRead.mockResolvedValue({
+      id: 'channel',
+      accessToken: 'fresh-token',
+      refreshToken: 'fresh-refresh',
+      expiresIn: 3600,
+    });
+    provider.analytics.mockResolvedValue(analytics);
+
+    expect(await service.checkAnalytics(org, 'integration', '7')).toEqual(
+      analytics
+    );
+
+    expect(refresh.refreshForRead).toHaveBeenCalledTimes(1);
+    expect(provider.analytics).toHaveBeenCalledWith(
+      'channel', 'fresh-token', 7
+    );
+    noWrites();
   });
 
   it('returns no data when the provider rejects the token, without a retry', async () => {
@@ -124,6 +154,7 @@ describe('channel analytics never refreshes or writes to the channel', () => {
   });
 
   it('loads analytics with the stored token when it is valid', async () => {
+    // A valid token is never renewed by a read.
     provider.analytics.mockResolvedValue(analytics);
 
     expect(await service.checkAnalytics(org, 'integration', '7')).toEqual(
@@ -131,6 +162,7 @@ describe('channel analytics never refreshes or writes to the channel', () => {
     );
 
     expect(provider.analytics).toHaveBeenCalledWith('channel', 'stored-token', 7);
+    expect(refresh.refreshForRead).not.toHaveBeenCalled();
     noWrites();
   });
 });

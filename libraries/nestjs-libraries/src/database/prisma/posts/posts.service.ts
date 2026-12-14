@@ -358,13 +358,20 @@ export class PostsService {
 
     const getIntegration = post.integration!;
 
-    // Analytics is a read: it never refreshes the token or writes to the
-    // channel. The refresh cron and the publish path are the only token writers.
+    // Analytics is a read: a failed refresh never flags the channel or
+    // notifies. Only providers without a refresh cron are renewed here (see
+    // RefreshIntegrationService.refreshForRead).
     if (dayjs(getIntegration?.tokenExpiration).isBefore(dayjs())) {
-      console.log(
-        `Post analytics skipped for integration ${getIntegration.id}: token expired`
+      const refresh = await this._refreshIntegrationService.refreshForRead(
+        getIntegration
       );
-      return [];
+      if (!refresh) {
+        console.log(
+          `Post analytics skipped for integration ${getIntegration.id}: token expired`
+        );
+        return [];
+      }
+      getIntegration.token = refresh.accessToken;
     }
 
     // const getIntegrationData = await ioRedis.get(

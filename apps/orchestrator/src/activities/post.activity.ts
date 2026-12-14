@@ -1160,8 +1160,12 @@ export class PostActivity {
       }
 
       return refresh;
-    } catch (err) {
-      await this._refreshIntegrationService.setBetweenSteps(integration);
+    } catch (err: any) {
+      await this._refreshIntegrationService.setBetweenSteps(
+        integration,
+        '',
+        err?.message || ''
+      );
       return false;
     }
   }
@@ -1189,8 +1193,12 @@ export class PostActivity {
       }
 
       return refresh;
-    } catch (err) {
-      await this._refreshIntegrationService.setBetweenSteps(integration, cause);
+    } catch (err: any) {
+      await this._refreshIntegrationService.setBetweenSteps(
+        integration,
+        cause,
+        err?.message || ''
+      );
       return false;
     }
   }

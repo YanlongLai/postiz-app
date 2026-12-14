@@ -315,12 +315,19 @@ export class IntegrationService {
   async informAboutRefreshError(
     orgId: string,
     integration: Integration,
-    err = ''
+    err = '',
+    reason = ''
   ) {
+    // Name the channel (several channels can share a provider) and, when the
+    // caller knows it, say which step failed: a rejected sign-in and a
+    // channel lookup that failed after a good sign-in need different fixes.
+    const channel = integration.name ? ` "${integration.name}"` : '';
     await this._notificationService.inAppNotification(
       orgId,
-      `Could not refresh your ${integration.providerIdentifier} channel ${err}`,
-      `Could not refresh your ${integration.providerIdentifier} channel ${err}. Please go back to the system and connect it again ${process.env.FRONTEND_URL}/launches`,
+      `Could not refresh your ${integration.providerIdentifier} channel${channel} ${err}`,
+      `Could not refresh your ${integration.providerIdentifier} channel${channel} ${err}.${
+        reason ? ` ${reason}.` : ''
+      } Please go back to the system and connect it again ${process.env.FRONTEND_URL}/launches`,
       true,
       false,
       'info'
@@ -478,13 +485,20 @@ export class IntegrationService {
       getIntegration.providerIdentifier
     );
 
-    // Analytics is a read: it never refreshes the token or writes to the
-    // channel. The refresh cron and the publish path are the only token writers.
+    // Analytics is a read: a failed refresh never flags the channel or
+    // notifies. Only providers without a refresh cron are renewed here (see
+    // RefreshIntegrationService.refreshForRead).
     if (dayjs(getIntegration?.tokenExpiration).isBefore(dayjs())) {
-      console.log(
-        `Analytics skipped for integration ${getIntegration.id}: token expired`
+      const refresh = await this._refreshIntegrationService.refreshForRead(
+        getIntegration
       );
-      return [];
+      if (!refresh) {
+        console.log(
+          `Analytics skipped for integration ${getIntegration.id}: token expired`
+        );
+        return [];
+      }
+      getIntegration.token = refresh.accessToken;
     }
 
     const getIntegrationData = await ioRedis.get(

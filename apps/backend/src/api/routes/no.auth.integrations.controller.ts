@@ -141,7 +141,16 @@ export class NoAuthIntegrationsController {
               refresh,
               auth.accessToken
             );
-            return res({ ...newAuth, refreshToken: body.refresh });
+            // reConnect returns the channel details only. Keep the refresh
+            // token and lifetime from the OAuth exchange that just happened:
+            // without them a reconnected channel was stored with an empty
+            // refresh token and a far-future expiry, so it published for about
+            // an hour and then needed another reconnect.
+            return res({
+              ...newAuth,
+              refreshToken: auth.refreshToken || body.refresh,
+              expiresIn: auth.expiresIn,
+            });
           } catch (err: any) {
             return res({
               error: err.message,

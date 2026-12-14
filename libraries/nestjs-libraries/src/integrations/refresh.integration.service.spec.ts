@@ -78,7 +78,8 @@ describe('RefreshIntegrationService', () => {
     expect(database.informAboutRefreshError).toHaveBeenCalledWith(
       'org',
       integration,
-      'token expired'
+      'token expired',
+      expect.stringContaining('The provider did not accept the stored sign-in')
     );
     expect(database.createOrUpdateIntegration).not.toHaveBeenCalled();
     // It re-read the channel three times (waiting 1 s, then 2 s) first.
@@ -228,5 +229,108 @@ describe('RefreshIntegrationService', () => {
     expect(row.token).toBe('new-token-1');
     expect(database.refreshNeeded).not.toHaveBeenCalled();
     expect(database.informAboutRefreshError).not.toHaveBeenCalled();
+  });
+
+  describe('refreshForRead (analytics)', () => {
+    let reader: RefreshIntegrationService;
+    let readProvider: {
+      refreshToken: jest.Mock;
+      refreshCron?: boolean;
+      reConnect?: jest.Mock;
+    };
+
+    beforeEach(() => {
+      readProvider = { refreshToken: jest.fn() };
+      reader = new RefreshIntegrationService(
+        { getSocialIntegration: () => readProvider } as any,
+        database as any,
+        {} as any
+      );
+    });
+
+    it('renews and stores the token of a provider without a refresh cron', async () => {
+      readProvider.refreshToken.mockResolvedValue({
+        id: 'channel',
+        accessToken: 'new-token',
+        refreshToken: 'new-refresh',
+        expiresIn: 3600,
+      });
+
+      const result = await reader.refreshForRead(integration);
+
+      expect(result && result.accessToken).toBe('new-token');
+      expect(database.createOrUpdateIntegration).toHaveBeenCalledTimes(1);
+      expect(
+        database.createOrUpdateIntegration.mock.calls[0].slice(8, 11)
+      ).toEqual(['new-token', 'new-refresh', 3600]);
+      expect(database.refreshNeeded).not.toHaveBeenCalled();
+      expect(database.informAboutRefreshError).not.toHaveBeenCalled();
+    });
+
+    it('leaves a provider with a refresh cron to its cron', async () => {
+      readProvider.refreshCron = true;
+
+      expect(await reader.refreshForRead(integration)).toBe(false);
+
+      expect(readProvider.refreshToken).not.toHaveBeenCalled();
+      expect(database.createOrUpdateIntegration).not.toHaveBeenCalled();
+    });
+
+    it('a failed refresh neither flags the channel nor notifies', async () => {
+      readProvider.refreshToken.mockRejectedValue(new Error('invalid_grant'));
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+
+      expect(await reader.refreshForRead(integration)).toBe(false);
+
+      expect(database.refreshNeeded).not.toHaveBeenCalled();
+      expect(database.informAboutRefreshError).not.toHaveBeenCalled();
+      expect(database.createOrUpdateIntegration).not.toHaveBeenCalled();
+    });
+
+    it('a failed channel lookup after a good refresh returns no token and writes nothing', async () => {
+      readProvider.refreshToken.mockResolvedValue({
+        id: 'google-user',
+        accessToken: 'new-token',
+        refreshToken: 'new-refresh',
+        expiresIn: 3600,
+      });
+      readProvider.reConnect = jest.fn(async () => {
+        throw new Error('Channel not found');
+      });
+      jest.spyOn(console, 'log').mockImplementation(() => {});
+
+      expect(
+        await reader.refreshForRead({
+          ...integration,
+          rootInternalId: 'google-user',
+        } as Integration)
+      ).toBe(false);
+
+      expect(database.refreshNeeded).not.toHaveBeenCalled();
+      expect(database.informAboutRefreshError).not.toHaveBeenCalled();
+      expect(database.createOrUpdateIntegration).not.toHaveBeenCalled();
+    });
+  });
+
+  it('setBetweenSteps names the channel lookup as the failed step', async () => {
+    const between = {
+      ...database,
+      setBetweenRefreshSteps: jest.fn(async () => ({})),
+    };
+    const steps = new RefreshIntegrationService(
+      { getSocialIntegration: () => provider } as any,
+      between as any,
+      {} as any
+    );
+
+    await steps.setBetweenSteps(integration, 'cause', 'Channel not found');
+
+    expect(between.setBetweenRefreshSteps).toHaveBeenCalledWith('integration');
+    expect(between.informAboutRefreshError).toHaveBeenCalledWith(
+      'org',
+      integration,
+      'cause',
+      'The sign-in was renewed, but the channel could not be confirmed with the provider (Channel not found)'
+    );
   });
 });

@@ -17,7 +17,11 @@ export class RefreshIntegrationService {
     private _integrationService: IntegrationService,
     private _temporalService: TemporalService
   ) {}
-  async refresh(integration: Integration, cause = ''): Promise<false | AuthTokenDetails> {
+  async refresh(
+    integration: Integration,
+    cause = '',
+    markOnFailure = true
+  ): Promise<false | AuthTokenDetails> {
     const socialProvider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
     );
@@ -44,7 +48,12 @@ export class RefreshIntegrationService {
       };
     }
 
-    const refresh = await this.refreshProcess(integration, socialProvider, cause);
+    const refresh = await this.refreshProcess(
+      integration,
+      socialProvider,
+      cause,
+      markOnFailure
+    );
 
     if (!refresh) {
       return false as const;
@@ -67,13 +76,57 @@ export class RefreshIntegrationService {
     return refresh;
   }
 
-  public async setBetweenSteps(integration: Integration, cause = '') {
+  public async setBetweenSteps(
+    integration: Integration,
+    cause = '',
+    error = ''
+  ) {
     await this._integrationService.setBetweenRefreshSteps(integration.id);
     await this._integrationService.informAboutRefreshError(
       integration.organizationId,
       integration,
-      cause
+      cause,
+      `The sign-in was renewed, but the channel could not be confirmed with the provider${
+        error ? ` (${error})` : ''
+      }`
     );
+  }
+
+  // Analytics is a read. Channels whose provider has a refresh cron keep a
+  // fresh token on their own, so the read leaves them alone. Providers without
+  // one (their access tokens only last an hour) were only refreshed by a
+  // publish, so their analytics stayed empty and asked for a reconnect: renew
+  // the token here, but a failure never flags the channel or notifies, and
+  // returns false so the caller shows no data.
+  public async refreshForRead(
+    integration: Integration
+  ): Promise<false | AuthTokenDetails> {
+    const socialProvider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+
+    if (!socialProvider || socialProvider.refreshCron) {
+      return false;
+    }
+
+    try {
+      const refresh = await this.refresh(integration, '', false);
+      if (!refresh || !refresh.accessToken) {
+        return false;
+      }
+
+      if (socialProvider.refreshWait) {
+        await timer(10000);
+      }
+
+      return refresh;
+    } catch (err: any) {
+      console.log(
+        `Token refresh for a read failed for integration ${integration.id}`,
+        err?.message || err
+      );
+      return false;
+    }
   }
 
   public async startRefreshWorkflow(orgId: string, id: string, integration: SocialProvider) {
@@ -94,7 +147,8 @@ export class RefreshIntegrationService {
   private async refreshProcess(
     integration: Integration,
     socialProvider: SocialProvider,
-    cause = ''
+    cause = '',
+    markOnFailure = true
   ): Promise<AuthTokenDetails | false> {
     let refreshError: any = undefined;
     const refresh: false | AuthTokenDetails = await socialProvider
@@ -155,6 +209,12 @@ export class RefreshIntegrationService {
         refreshError?.message || refreshError || 'no access token returned'
       );
 
+      // A read (analytics) never flags the channel: the publish path will
+      // try again and flag it there if the sign-in is really gone.
+      if (!markOnFailure) {
+        return false;
+      }
+
       // informAboutRefreshError (with the failure cause) already notifies
       // the user, and refreshNeeded sets the same flag disconnectChannel
       // would — calling disconnectChannel here sent a second, cause-less
@@ -167,7 +227,10 @@ export class RefreshIntegrationService {
       await this._integrationService.informAboutRefreshError(
         integration.organizationId,
         integration,
-        cause
+        cause,
+        `The provider did not accept the stored sign-in (${
+          refreshError?.message || refreshError || 'no access token returned'
+        })`
       );
 
       return false;
