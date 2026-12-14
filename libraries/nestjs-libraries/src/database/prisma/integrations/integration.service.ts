@@ -540,6 +540,21 @@ export class IntegrationService {
     return this._integrationRepository.checkForDeletedOnceAndUpdate(org, page);
   }
 
+  // DappGo patch: live channels of the given providers (ids only).
+  liveIntegrationsOf(providers: string[]) {
+    return this._integrationRepository.liveIntegrationsOf(providers);
+  }
+
+  // DappGo patch: a channel that just left "between steps" (page picked) gets
+  // its refresh cycle; the one started at connect ended on inBetweenSteps.
+  private ensureRefreshCycle(org: string, id: string, providerIdentifier?: string) {
+    if (!providerIdentifier) return;
+    const provider = this._integrationManager.getSocialIntegration(providerIdentifier);
+    if (provider) {
+      this._refreshIntegrationService.ensureRefreshWorkflow(org, id, provider);
+    }
+  }
+
   async saveProviderPage(org: string, id: string, data: any) {
     const getIntegration = await this._integrationRepository.getIntegrationById(
       org,
@@ -620,6 +635,12 @@ export class IntegrationService {
     if (!saved) {
       throw new HttpException('Invalid request', HttpStatus.BAD_REQUEST);
     }
+
+    this.ensureRefreshCycle(
+      org,
+      (saved as { id?: string })?.id || id,
+      getIntegration.providerIdentifier
+    );
 
     return { success: true };
   }

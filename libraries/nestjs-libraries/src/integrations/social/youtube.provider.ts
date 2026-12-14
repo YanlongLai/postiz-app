@@ -307,14 +307,19 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
       Math.floor(expiryDate.getTime() / 1000) -
       Math.floor(new Date().getTime() / 1000);
 
-    const { data } = await user.userinfo.get();
+    // DappGo patch: the profile is only display data; a failed userinfo call
+    // must not turn a working refresh into a failed one (and flag the channel).
+    const data = await user.userinfo
+      .get()
+      .then((r) => r.data)
+      .catch(() => ({} as { id?: string | null; name?: string | null; picture?: string | null }));
 
     return {
       accessToken: credentials.access_token!,
       expiresIn: unixTimestamp!,
       refreshToken: credentials.refresh_token ?? refresh_token,
-      id: data.id!,
-      name: data.name!,
+      id: data?.id || '',
+      name: data?.name || '',
       picture: data?.picture || '',
       username: '',
     };

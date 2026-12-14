@@ -1,6 +1,9 @@
-import { forwardRef, Inject, Injectable } from '@nestjs/common';
+import { forwardRef, Inject, Injectable, OnApplicationBootstrap } from '@nestjs/common';
 import { Integration } from '@prisma/client';
-import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
+import {
+  IntegrationManager,
+  socialIntegrationList,
+} from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import {
   AuthTokenDetails,
@@ -9,15 +12,65 @@ import {
 import { TemporalService } from 'nestjs-temporal-core';
 import { timer } from '@gitroom/helpers/utils/timer';
 
+// OAuth answers that mean the refresh token itself is no longer usable: only
+// these flag a channel from the refresh cycle.
+const DEFINITIVE_REFRESH_ERROR =
+  /invalid_grant|unauthorized_client|invalid_client|token (?:has been )?(?:expired or )?revoked|refresh token (?:is )?(?:invalid|expired)/i;
+export const isDefinitiveRefreshError = (err: any) =>
+  DEFINITIVE_REFRESH_ERROR.test(
+    [
+      err?.message,
+      err?.response?.data?.error,
+      err?.response?.data?.error_description,
+      typeof err?.response?.data === 'string' ? err.response.data : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+  );
+
 @Injectable()
-export class RefreshIntegrationService {
+export class RefreshIntegrationService implements OnApplicationBootstrap {
   constructor(
     private _integrationManager: IntegrationManager,
     @Inject(forwardRef(() => IntegrationService))
     private _integrationService: IntegrationService,
     private _temporalService: TemporalService
   ) {}
-  async refresh(integration: Integration, cause = ''): Promise<false | AuthTokenDetails> {
+  // DappGo patch: at boot (the RUN_CRON process), every live channel of a
+  // provider with a refresh cycle gets one if it has none, so channels that
+  // never publish or were connected before cycles existed are covered too.
+  onApplicationBootstrap() {
+    if (!process.env.RUN_CRON) return;
+    setTimeout(() => {
+      this.ensureAllRefreshWorkflows().catch((err) =>
+        console.warn('Could not start refresh cycles at boot:', (err as Error)?.message || String(err))
+      );
+    }, 30_000).unref?.();
+  }
+
+  async ensureAllRefreshWorkflows() {
+    const providers = socialIntegrationList
+      .filter((p) => p.refreshCron)
+      .map((p) => p.identifier);
+    const live = await this._integrationService.liveIntegrationsOf(providers);
+    let started = 0;
+    for (const row of live) {
+      const provider = this._integrationManager.getSocialIntegration(row.providerIdentifier);
+      if (await this.ensureRefreshWorkflow(row.organizationId, row.id, provider)) started += 1;
+    }
+    console.log(`Refresh cycles ensured at boot: ${started} of ${live.length} channels`);
+    return started;
+  }
+
+  // options.cycle: called by the refresh cycle itself. A refresh error that is
+  // not definitive (a Google 5xx, a timeout) is thrown instead of flagging the
+  // channel: the activity retries, and the cycle never disconnects a channel
+  // over a passing error. The publish path keeps its behaviour.
+  async refresh(
+    integration: Integration,
+    cause = '',
+    options: { cycle?: boolean } = {}
+  ): Promise<false | AuthTokenDetails> {
     const socialProvider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
     );
@@ -44,7 +97,7 @@ export class RefreshIntegrationService {
       };
     }
 
-    const refresh = await this.refreshProcess(integration, socialProvider, cause);
+    const refresh = await this.refreshProcess(integration, socialProvider, cause, options);
 
     if (!refresh) {
       return false as const;
@@ -78,8 +131,9 @@ export class RefreshIntegrationService {
     // DappGo patch: a refresh from anywhere (a publish, a token-error retry)
     // makes sure the channel's refresh cycle runs, so a cycle that ended
     // restarts by itself. USE_EXISTING: the cycle calls this method itself and
-    // must never be replaced from inside its own activity.
-    await this.ensureRefreshWorkflow(
+    // must never be replaced from inside its own activity. Not awaited: a slow
+    // Temporal call never delays a refresh.
+    void this.ensureRefreshWorkflow(
       integration.organizationId,
       integration.id,
       socialProvider
@@ -93,13 +147,13 @@ export class RefreshIntegrationService {
     id: string,
     integration: SocialProvider
   ) {
-    if (!integration.refreshCron) {
+    if (!integration?.refreshCron) {
       return false;
     }
     try {
-      await this._temporalService.client
-        .getRawClient()
-        ?.workflow.start(`refreshTokenWorkflow`, {
+      const client = this._temporalService?.client?.getRawClient?.();
+      if (!client) return false;
+      await client.workflow.start(`refreshTokenWorkflow`, {
           workflowId: `refresh_${id}`,
           args: [{ integrationId: id, organizationId: orgId }],
           taskQueue: 'main',
@@ -142,7 +196,8 @@ export class RefreshIntegrationService {
   private async refreshProcess(
     integration: Integration,
     socialProvider: SocialProvider,
-    cause = ''
+    cause = '',
+    options: { cycle?: boolean } = {}
   ): Promise<AuthTokenDetails | false> {
     let refreshError: any = undefined;
     const refresh: false | AuthTokenDetails = await socialProvider
@@ -151,6 +206,13 @@ export class RefreshIntegrationService {
         refreshError = err;
         return false as const;
       });
+
+    if (options.cycle && refreshError && !isDefinitiveRefreshError(refreshError)) {
+      throw new Error(
+        `Refresh of ${integration.providerIdentifier} integration ${integration.id} failed, will retry: ` +
+          String(refreshError?.message || refreshError?.name || 'error').slice(0, 200)
+      );
+    }
 
     if (!refresh || !refresh.accessToken) {
       // Two flows can refresh the same channel at once (two posts, a post and

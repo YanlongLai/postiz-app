@@ -3,6 +3,11 @@
 // mocked, the refresh service is real.
 jest.mock('@gitroom/nestjs-libraries/integrations/integration.manager', () => ({
   IntegrationManager: class {},
+  socialIntegrationList: [
+    { identifier: 'youtube', refreshCron: true },
+    { identifier: 'threads', refreshCron: true },
+    { identifier: 'x' },
+  ],
 }));
 jest.mock(
   '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service',
@@ -40,6 +45,7 @@ describe('RefreshIntegrationService', () => {
     getIntegrationById: jest.Mock;
     refreshNeeded: jest.Mock;
     informAboutRefreshError: jest.Mock;
+    liveIntegrationsOf?: jest.Mock;
   };
   let service: RefreshIntegrationService;
 
@@ -231,7 +237,10 @@ describe('RefreshIntegrationService', () => {
   });
 
   // DappGo patch: a successful refresh makes sure the refresh cycle runs,
-  // without ever replacing a running cycle (it calls refresh() itself).
+  // without ever replacing a running cycle (it calls refresh() itself), and
+  // without waiting for Temporal.
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
   it('starts the refresh cycle with USE_EXISTING after a successful refresh', async () => {
     const start = jest.fn(async () => ({}));
     const cycled = new RefreshIntegrationService(
@@ -241,6 +250,7 @@ describe('RefreshIntegrationService', () => {
     );
     provider.refreshToken.mockResolvedValue({ accessToken: 'new', refreshToken: 'old-refresh', expiresIn: 3600 });
     expect(await cycled.refresh(integration)).toMatchObject({ accessToken: 'new' });
+    await flush();
     expect(start).toHaveBeenCalledWith('refreshTokenWorkflow', {
       workflowId: 'refresh_integration',
       args: [{ integrationId: 'integration', organizationId: 'org' }],
@@ -249,16 +259,22 @@ describe('RefreshIntegrationService', () => {
     });
   });
 
-  it('a Temporal error never fails the refresh, and providers without a cycle start none', async () => {
+  it('a hanging or failing Temporal never delays or fails the refresh; providers without a cycle start none', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const start = jest.fn(async () => { throw new Error('temporal down'); });
     provider.refreshToken.mockResolvedValue({ accessToken: 'new', refreshToken: 'old-refresh', expiresIn: 3600 });
+    const hanging = new RefreshIntegrationService(
+      { getSocialIntegration: () => ({ ...provider, refreshCron: true }) } as any,
+      database as any,
+      { client: { getRawClient: () => ({ workflow: { start: () => new Promise(() => undefined) } }) } } as any
+    );
+    expect(await hanging.refresh(integration)).toMatchObject({ accessToken: 'new' });
     const failing = new RefreshIntegrationService(
       { getSocialIntegration: () => ({ ...provider, refreshCron: true }) } as any,
       database as any,
-      { client: { getRawClient: () => ({ workflow: { start } }) } } as any
+      { client: { getRawClient: () => ({ workflow: { start: async () => { throw new Error('temporal down'); } } }) } } as any
     );
     expect(await failing.refresh(integration)).toMatchObject({ accessToken: 'new' });
+    await flush();
     expect(warn).toHaveBeenCalledTimes(1);
     const none = jest.fn();
     const noCycle = new RefreshIntegrationService(
@@ -267,7 +283,43 @@ describe('RefreshIntegrationService', () => {
       { client: { getRawClient: () => ({ workflow: { start: none } }) } } as any
     );
     expect(await noCycle.refresh(integration)).toMatchObject({ accessToken: 'new' });
+    await flush();
     expect(none).not.toHaveBeenCalled();
+    expect(await service.ensureRefreshWorkflow('org', 'x', { refreshCron: true } as any)).toBe(false); // no Temporal client
     warn.mockRestore();
+  });
+
+  it('in the refresh cycle a passing provider error is thrown for a retry and never flags the channel', async () => {
+    provider.refreshToken.mockRejectedValue(new Error('Request failed with status code 503'));
+    await expect(service.refresh(integration, '', { cycle: true })).rejects.toThrow('will retry');
+    expect(database.refreshNeeded).not.toHaveBeenCalled();
+    expect(database.informAboutRefreshError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['invalid_grant message', Object.assign(new Error('invalid_grant'), {})],
+    ['invalid_grant body', Object.assign(new Error('Request failed with status code 400'), { response: { data: { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' } } })],
+  ])('in the refresh cycle a definitive OAuth answer (%s) still flags the channel', async (_name, error) => {
+    provider.refreshToken.mockRejectedValue(error);
+    expect(await service.refresh(integration, '', { cycle: true })).toBe(false);
+    expect(database.refreshNeeded).toHaveBeenCalledWith('org', 'integration');
+  });
+
+  it('at boot it starts a cycle for every live channel of a provider with one', async () => {
+    const start = jest.fn(async () => ({}));
+    database.liveIntegrationsOf = jest.fn(async () => [
+      { id: 'yt-1', organizationId: 'org', providerIdentifier: 'youtube' },
+      { id: 'yt-2', organizationId: 'org', providerIdentifier: 'youtube' },
+    ]);
+    const log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    const booted = new RefreshIntegrationService(
+      { getSocialIntegration: () => ({ refreshCron: true }) } as any,
+      database as any,
+      { client: { getRawClient: () => ({ workflow: { start } }) } } as any
+    );
+    expect(await booted.ensureAllRefreshWorkflows()).toBe(2);
+    expect(database.liveIntegrationsOf).toHaveBeenCalledWith(['youtube', 'threads']);
+    expect(start.mock.calls.map((c: any[]) => c[1].workflowId)).toEqual(['refresh_yt-1', 'refresh_yt-2']);
+    log.mockRestore();
   });
 });
