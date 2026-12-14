@@ -71,7 +71,7 @@ try {
     const run = (apply) => docker(['run', '--rm', '--pull=never', '--network', 'container:' + name,
       '--entrypoint', 'node', ...mounts, '-e', 'DATABASE_URL=postgresql://drill:' + password + '@127.0.0.1:5432/postgres',
       operatorImage, '-e', `const{PrismaClient}=require('/app/node_modules/@prisma/client');const d=new PrismaClient();
-      require('/operator/apply-upgrade.cjs').applyUpgrade(d,{apply:${apply}})
+      require('/operator/apply-upgrade.cjs').applyV225(d,{apply:${apply}})
       .then(r=>console.log(JSON.stringify(r))).catch(e=>{console.error(e.safeCode||'operator_failed');process.exitCode=1})
       .finally(()=>d.$disconnect());`]);
     const first = JSON.parse(run(true));

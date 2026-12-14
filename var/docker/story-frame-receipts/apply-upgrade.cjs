@@ -32,30 +32,77 @@ async function schemaDigest(db) {
   return digest(rows[0].catalog);
 }
 
+const DESTRUCTIVE_SQL = /\b(?:DROP\s+(?:TABLE|COLUMN|TYPE|SCHEMA)|TRUNCATE|DELETE\s+FROM|UPDATE\s+\")/i;
+const splitStatements = (sql) => sql.replace(/^\s*--[^\n]*(?:\n|$)/gm, '').split(';').map((s) => s.trim()).filter(Boolean);
+const isDigest = (value) => /^[0-9a-f]{64}$/.test(value);
+// v2.26.1 part 2: CREATE INDEX CONCURRENTLY on existing tables. Each statement
+// runs on its own (PostgreSQL refuses CONCURRENTLY inside a transaction) and
+// carries IF NOT EXISTS so an interrupted run can be resumed.
+const CONCURRENT_INDEX = /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+"([A-Za-z0-9_]+)"\s+ON\s+"[A-Za-z0-9_]+"\s*\([^;]*\)$/;
+
 function loadPlan(directory = __dirname) {
   const plan = JSON.parse(readFileSync(join(directory, 'upgrade-v225.json'), 'utf8'));
   const sql = readFileSync(join(directory, 'upgrade-v225.sql'), 'utf8');
   if (plan.version !== 'postiz-v2.25.0' ||
-      !['baseline_sha256', 'target_sha256', 'sql_sha256'].every((k) => /^[0-9a-f]{64}$/.test(plan[k])) ||
+      !['baseline_sha256', 'target_sha256', 'sql_sha256'].every((k) => isDigest(plan[k])) ||
       digest(sql) !== plan.sql_sha256) fail('postiz_upgrade_plan_invalid');
-  const statements = sql.replace(/^\s*--[^\n]*(?:\n|$)/gm, '').split(';').map((s) => s.trim()).filter(Boolean);
-  if (statements.length !== plan.statement_count || !statements.length ||
-      /\b(?:DROP\s+(?:TABLE|COLUMN|TYPE|SCHEMA)|TRUNCATE|DELETE\s+FROM|UPDATE\s+\")/i.test(sql)) {
+  const statements = splitStatements(sql);
+  if (statements.length !== plan.statement_count || !statements.length || DESTRUCTIVE_SQL.test(sql)) {
     fail('postiz_upgrade_sql_invalid');
   }
-  return { plan, statements };
+  return { plan, statements, concurrent: [], indexNames: [] };
 }
 
-async function applyUpgrade(db, { apply = false, directory = __dirname } = {}) {
-  const { plan, statements } = loadPlan(directory);
+function loadPlanV2261(directory = __dirname) {
+  const plan = JSON.parse(readFileSync(join(directory, 'upgrade-v2261.json'), 'utf8'));
+  const sql = readFileSync(join(directory, 'upgrade-v2261.sql'), 'utf8');
+  const concurrentSql = readFileSync(join(directory, 'upgrade-v2261-concurrent.sql'), 'utf8');
+  if (plan.version !== 'postiz-v2.26.1' ||
+      !['baseline_sha256', 'intermediate_sha256', 'target_sha256', 'sql_sha256', 'concurrent_sql_sha256']
+        .every((k) => isDigest(plan[k])) ||
+      digest(sql) !== plan.sql_sha256 || digest(concurrentSql) !== plan.concurrent_sql_sha256) {
+    fail('postiz_upgrade_plan_invalid');
+  }
+  const statements = splitStatements(sql);
+  const concurrent = splitStatements(concurrentSql);
+  if (statements.length !== plan.statement_count || !statements.length || DESTRUCTIVE_SQL.test(sql) ||
+      statements.some((s) => /\bCONCURRENTLY\b/i.test(s))) fail('postiz_upgrade_sql_invalid');
+  if (concurrent.length !== plan.concurrent_statement_count || !concurrent.length ||
+      concurrent.some((s) => !CONCURRENT_INDEX.test(s))) fail('postiz_upgrade_concurrent_sql_invalid');
+  const indexNames = concurrent.map((s) => CONCURRENT_INDEX.exec(s)[1]);
+  if (new Set(indexNames).size !== indexNames.length) fail('postiz_upgrade_concurrent_sql_invalid');
+  return { plan, statements, concurrent, indexNames };
+}
+
+// Catalog digest with the named indexes left out: the state between part 1
+// (committed) and part 2 (some or none of its indexes built yet).
+async function schemaDigestWithout(db, indexNames) {
+  const rows = await db.$queryRawUnsafe(CATALOG_SQL);
+  if (rows.length !== 1 || typeof rows[0].catalog !== 'string') fail('postiz_upgrade_catalog_invalid');
+  const catalog = JSON.parse(rows[0].catalog);
+  const skip = new Set(indexNames);
+  catalog.indexes = (catalog.indexes || []).filter((entry) => !skip.has(entry[1]));
+  return digest(JSON.stringify(catalog));
+}
+
+async function invalidIndexes(db, indexNames) {
+  const rows = await db.$queryRawUnsafe(`SELECT c.relname AS name FROM pg_index i
+    JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname='public' AND NOT i.indisvalid`);
+  const wanted = new Set(indexNames);
+  return rows.map((row) => row.name).filter((name) => wanted.has(name));
+}
+
+// Part 1: one transaction, exclusive locks, baseline -> expected digest.
+async function applyTransactional(db, plan, statements, expectedAfter, { apply, lockName }) {
   return db.$transaction(async (tx) => {
     await tx.$executeRawUnsafe("SET LOCAL search_path TO public");
     await tx.$executeRawUnsafe("SET LOCAL lock_timeout TO '5s'");
     if (apply) {
-      await tx.$queryRawUnsafe("SELECT true AS locked FROM pg_advisory_xact_lock(hashtext('dappgo-postiz-upgrade-v225'))");
+      await tx.$queryRawUnsafe(`SELECT true AS locked FROM pg_advisory_xact_lock(hashtext('${lockName}'))`);
     }
     const before = await schemaDigest(tx);
-    if (before === plan.target_sha256) return { status: 'verified', version: plan.version, sql_sha256: plan.sql_sha256 };
+    if (before === plan.target_sha256) return 'verified';
     if (apply) {
       // Lock existing relations before validating. Concurrent DDL changing the
       // reviewed catalog either waits or causes a bounded atomic rollback.
@@ -68,9 +115,59 @@ async function applyUpgrade(db, { apply = false, directory = __dirname } = {}) {
     if (before !== plan.baseline_sha256) fail('postiz_upgrade_baseline_mismatch');
     if (!apply) fail('postiz_upgrade_not_applied');
     for (const statement of statements) await tx.$executeRawUnsafe(statement);
-    if (await schemaDigest(tx) !== plan.target_sha256) fail('postiz_upgrade_target_mismatch');
-    return { status: 'applied', version: plan.version, sql_sha256: plan.sql_sha256 };
+    if (await expectedAfter(tx) !== true) fail('postiz_upgrade_target_mismatch');
+    return 'applied';
   }, { maxWait: 5000, timeout: 60000 });
+}
+
+async function applyV225(db, { apply = false, directory = __dirname } = {}) {
+  const { plan, statements } = loadPlan(directory);
+  const status = await applyTransactional(db, plan, statements,
+    async (tx) => (await schemaDigest(tx)) === plan.target_sha256,
+    { apply, lockName: 'dappgo-postiz-upgrade-v225' });
+  return { status, version: plan.version, sql_sha256: plan.sql_sha256 };
+}
+
+async function applyV2261(db, { apply = false, directory = __dirname } = {}) {
+  const { plan, statements, concurrent, indexNames } = loadPlanV2261(directory);
+  const result = (status) => ({ status, version: plan.version, sql_sha256: plan.sql_sha256,
+    concurrent_sql_sha256: plan.concurrent_sql_sha256 });
+  const full = await schemaDigest(db);
+  if (full === plan.target_sha256) {
+    if ((await invalidIndexes(db, indexNames)).length) fail('postiz_upgrade_invalid_index');
+    return result('verified');
+  }
+  let partOne = 'resumed';
+  if (await schemaDigestWithout(db, indexNames) !== plan.intermediate_sha256) {
+    partOne = await applyTransactional(db, plan, statements,
+      async (tx) => (await schemaDigestWithout(tx, indexNames)) === plan.intermediate_sha256,
+      { apply, lockName: 'dappgo-postiz-upgrade-v2261' });
+    if (partOne === 'verified') return result('verified');
+  }
+  if (!apply) fail('postiz_upgrade_not_applied');
+  // An interrupted CONCURRENTLY build leaves an INVALID index that IF NOT
+  // EXISTS would silently keep: stop and let the operator drop it.
+  if ((await invalidIndexes(db, indexNames)).length) fail('postiz_upgrade_invalid_index');
+  for (const statement of concurrent) await db.$executeRawUnsafe(statement);
+  if ((await invalidIndexes(db, indexNames)).length) fail('postiz_upgrade_invalid_index');
+  if (await schemaDigest(db) !== plan.target_sha256) fail('postiz_upgrade_target_mismatch');
+  return result(partOne === 'resumed' ? 'resumed' : 'applied');
+}
+
+// Plans run in order; a later plan's baseline is the earlier plan's target.
+// A database already past v2.25 skips it instead of failing its baseline.
+async function applyUpgrade(db, { apply = false, directory = __dirname } = {}) {
+  const v2261 = loadPlanV2261(directory);
+  const v225 = loadPlan(directory);
+  if (v2261.plan.baseline_sha256 !== v225.plan.target_sha256) fail('postiz_upgrade_plan_chain_invalid');
+  const full = await schemaDigest(db);
+  const past225 = full === v2261.plan.target_sha256 ||
+    (await schemaDigestWithout(db, v2261.indexNames)) === v2261.plan.intermediate_sha256;
+  const first = past225 ? { status: 'verified', version: v225.plan.version, sql_sha256: v225.plan.sql_sha256 }
+    : await applyV225(db, { apply, directory });
+  const second = await applyV2261(db, { apply, directory });
+  const status = first.status === 'verified' && second.status === 'verified' ? 'verified' : 'applied';
+  return { status, version: v2261.plan.version, plans: [first, second] };
 }
 
 if (require.main === module) {
@@ -86,4 +183,5 @@ if (require.main === module) {
       .finally(() => db.$disconnect());
   }
 }
-module.exports = { CATALOG_SQL, schemaDigest, loadPlan, applyUpgrade };
+module.exports = { CATALOG_SQL, schemaDigest, schemaDigestWithout, loadPlan, loadPlanV2261,
+  applyV225, applyV2261, applyUpgrade };

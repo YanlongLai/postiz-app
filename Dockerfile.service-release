@@ -1,9 +1,12 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 # Reuse reviewed OS/native tooling, not the previous overlay's dependencies.
-# v2.26.1 port: upstream requires Node 22.23.4 (package.json engines). The base
-# digest below still carries Node 22.20.0, so this build stops at the version
-# check until the base image is rebuilt and both FROM digests are replaced.
+# v2.26.1 port: upstream requires Node 22.23.4 (package.json engines). The
+# reviewed base (Debian bookworm) carries Node 22.20.0, so both stages take the
+# node binary from the official node:22.23.4-bookworm-slim image (same distro
+# and glibc; pnpm, pm2 and the OS tooling stay the base's).
+FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS node-22-23-4
 FROM ghcr.io/yanlonglai/postiz-app@sha256:79edf72054bef8a2d1f28378d3060ddec1d1c76578a4bdfac2a9826b197fa40d AS builder
+COPY --from=node-22-23-4 /usr/local/bin/node /usr/local/bin/node
 WORKDIR /release
 ENV STORAGE_PROVIDER=local
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /release/
@@ -27,6 +30,7 @@ RUN pnpm --filter ./apps/frontend run build --webpack \
     && node var/docker/story-frame-receipts/verify-frontend-routes.cjs \
     && node var/docker/story-frame-receipts/build-workflow-bundle.cjs
 FROM ghcr.io/yanlonglai/postiz-app@sha256:79edf72054bef8a2d1f28378d3060ddec1d1c76578a4bdfac2a9826b197fa40d AS release
+COPY --from=node-22-23-4 /usr/local/bin/node /usr/local/bin/node
 # Image-local only: replace the inherited source tree, including deleted routes.
 # Merely COPY-ing on top would resurrect files removed by the upstream release.
 RUN test -d /app && mv /app /inherited-app && mkdir /app \

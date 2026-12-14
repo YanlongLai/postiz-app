@@ -1,0 +1,10 @@
+{
+  "version": "postiz-v2.26.1",
+  "baseline_sha256": "a3f4517197dee1588d7928dea526536bdf1e3dd5e7feff8bc7166b59f5f6dba7",
+  "intermediate_sha256": "ceb398ad044fbb5d205687ff4d8e45c436c755acdd7f94abc41b01305983e1a9",
+  "target_sha256": "de8e7f3f0d460b413b6d03020b5df75f5ce6d512014714c907714ecbf4adb30a",
+  "sql_sha256": "0bd8ae04645b966812a67a94828d5abaf12f6c19579173069e02d2b7714da2f2",
+  "statement_count": 32,
+  "concurrent_sql_sha256": "5d3387150f14be056e759132affff2224d1cd4ef90a1242d69f8e727d3fb6e86",
+  "concurrent_statement_count": 10
+}

@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const { mkdtempSync, writeFileSync, readFileSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
-const { CATALOG_SQL, applyUpgrade, loadPlan, schemaDigest } = require('./apply-upgrade.cjs');
+const { CATALOG_SQL, applyV225: applyUpgrade, loadPlan, loadPlanV2261, schemaDigest } = require('./apply-upgrade.cjs');
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 const fixture = (t, options = {}) => {
   const directory = mkdtempSync(join(tmpdir(), 'postiz-upgrade-plan-'));
@@ -78,4 +78,50 @@ test('rejects changed bytes and invalid identity/count', (t) => {
   for (const plan of [{ sql_sha256: '0'.repeat(64) }, { baseline_sha256: 'invalid' }, { version: 'unreviewed' }, { statement_count: 2 }]) {
     assert.throws(() => loadPlan(fixture(t, { plan })), /plan_invalid|sql_invalid/);
   }
+});
+
+// v2.26.1 plan (two parts). Real-database behaviour (apply, re-apply, check,
+// interrupted part 2, INVALID leftover index, drift) is exercised by the
+// synthetic drill on the production Postgres image; these bind the files.
+test('checked-in v2.26.1 plan binds both SQL parts and chains onto the v2.25 target', () => {
+  const v2261 = loadPlanV2261();
+  assert.equal(v2261.statements.length, 32);
+  assert.equal(v2261.concurrent.length, 10);
+  assert.equal(v2261.plan.sql_sha256, hash(readFileSync(join(__dirname, 'upgrade-v2261.sql'))));
+  assert.equal(v2261.plan.concurrent_sql_sha256, hash(readFileSync(join(__dirname, 'upgrade-v2261-concurrent.sql'))));
+  assert.equal(v2261.plan.baseline_sha256, loadPlan().plan.target_sha256);
+  assert(v2261.statements.every((s) => !/CONCURRENTLY/i.test(s)));
+});
+const fixture2261 = (t, { sql, concurrent, plan } = {}) => {
+  const directory = mkdtempSync(join(tmpdir(), 'postiz-upgrade-2261-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  sql = sql || 'ALTER TABLE "Post" ADD COLUMN "batchId" TEXT;';
+  concurrent = concurrent || 'CREATE INDEX CONCURRENTLY IF NOT EXISTS "Post_batchId_idx" ON "Post"("batchId");';
+  writeFileSync(join(directory, 'upgrade-v2261.sql'), sql);
+  writeFileSync(join(directory, 'upgrade-v2261-concurrent.sql'), concurrent);
+  writeFileSync(join(directory, 'upgrade-v2261.json'), JSON.stringify({ version: 'postiz-v2.26.1',
+    baseline_sha256: hash('b'), intermediate_sha256: hash('i'), target_sha256: hash('t'),
+    sql_sha256: hash(sql), statement_count: 1, concurrent_sql_sha256: hash(concurrent),
+    concurrent_statement_count: 1, ...plan }));
+  return directory;
+};
+test('v2.26.1 fixture plan loads', (t) => {
+  assert.deepEqual(loadPlanV2261(fixture2261(t)).indexNames, ['Post_batchId_idx']);
+});
+for (const concurrent of [
+  'CREATE INDEX CONCURRENTLY "Post_batchId_idx" ON "Post"("batchId");',
+  'CREATE INDEX "Post_batchId_idx" ON "Post"("batchId");',
+  'DROP INDEX CONCURRENTLY "Post_batchId_idx";',
+  'CREATE INDEX CONCURRENTLY IF NOT EXISTS "Post_batchId_idx" ON "Post"("batchId"); DELETE FROM "Post"',
+]) {
+  test('part 2 accepts only resumable CREATE INDEX CONCURRENTLY: ' + concurrent.slice(0, 40), (t) => {
+    assert.throws(() => loadPlanV2261(fixture2261(t, { concurrent, plan: { concurrent_statement_count: concurrent.split(';').filter((x) => x.trim()).length } })),
+      /concurrent_sql_invalid/);
+  });
+}
+test('part 1 rejects CONCURRENTLY, destructive SQL and changed bytes', (t) => {
+  assert.throws(() => loadPlanV2261(fixture2261(t, { sql: 'CREATE INDEX CONCURRENTLY "x" ON "Post"("id");' })), /sql_invalid/);
+  assert.throws(() => loadPlanV2261(fixture2261(t, { sql: 'ALTER TABLE "Post" DROP COLUMN "x";' })), /sql_invalid/);
+  assert.throws(() => loadPlanV2261(fixture2261(t, { plan: { sql_sha256: '0'.repeat(64) } })), /plan_invalid/);
+  assert.throws(() => loadPlanV2261(fixture2261(t, { plan: { intermediate_sha256: 'x' } })), /plan_invalid/);
 });
