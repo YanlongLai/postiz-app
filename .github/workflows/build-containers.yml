@@ -20,7 +20,8 @@ jobs:
       - name: Get Container Version
         id: getcontainerver
         run: |
-          echo "containerver=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          [[ "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo "not usable as an image tag: $GITHUB_REF_NAME" >&2; exit 1; }
+          echo "containerver=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
 
   build-containers:
     needs: build-containers-common

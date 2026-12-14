@@ -189,6 +189,7 @@ async function applyUpgrade(db, { apply = false, directory = __dirname } = {}) {
   const past225 = past2261 || full === v2261.plan.target_sha256 ||
     (await schemaDigestWithout(db, v2261.indexNames)) === v2261.plan.intermediate_sha256;
   const first = past225 ? verified(v225) : await applyV225(db, { apply, directory });
+  if (past2261 && (await invalidIndexes(db, v2261.indexNames)).length) fail('postiz_upgrade_invalid_index');
   const second = past2261
     ? { ...verified(v2261), concurrent_sql_sha256: v2261.plan.concurrent_sql_sha256 }
     : await applyV2261(db, { apply, directory });

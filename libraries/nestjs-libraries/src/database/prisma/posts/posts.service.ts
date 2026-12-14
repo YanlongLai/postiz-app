@@ -1783,6 +1783,16 @@ export class PostsService {
       );
     }
 
+    // DappGo patch: a queued post whose date has passed may be publishing right
+    // now (story frames, a Facebook video in its AI-label wait). Restarting its
+    // workflow would lose the run's receipts and publish it again at the new
+    // date, so its date only changes once the publish has finished.
+    if (queued && dayjs(getPostById.publishDate).isBefore(dayjs())) {
+      throw new BadRequestException(
+        'This post is being published, its date can change once that finishes'
+      );
+    }
+
     // DappGo patch: rescheduling clears the platform id and queues the post,
     // so a published post is only rescheduled on an explicit republish.
     if (action === 'schedule' && republish !== true) {

@@ -281,16 +281,36 @@ describe('PUT /posts/:id/date: rescheduling a published post', () => {
   });
 
   it('a queued post is rescheduled without the flag', async () => {
-    const { service, repo } = setup({ byId: { [queued.id]: queued } });
+    const upcoming = { ...queued, publishDate: new Date(Date.now() + 3_600_000) };
+    const { service, repo } = setup({ byId: { [queued.id]: upcoming } });
 
     await service.changeDate(
       'org',
       queued.id,
-      '2026-12-08T10:00:00',
+      new Date(Date.now() + 7_200_000).toISOString(),
       'schedule'
     );
     expect(repo.changeDate).toHaveBeenCalledTimes(1);
   });
+
+  // upstream 5c2a1a8f restarts a queued post's workflow on any date change; a
+  // post whose date has passed may be mid-publish (story frames, an AI video).
+  it.each(['update', 'schedule'] as const)(
+    "refuses action '%s' while a queued post may be publishing, and changes nothing",
+    async (action) => {
+      const { service, repo } = setup({ byId: { [queued.id]: queued } });
+
+      await expect(
+        service.changeDate(
+          'org',
+          queued.id,
+          new Date(Date.now() + 7_200_000).toISOString(),
+          action
+        )
+      ).rejects.toThrow('This post is being published');
+      expect(repo.changeDate).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe('PUT /public/v1/posts/:id/status: queueing a published post', () => {

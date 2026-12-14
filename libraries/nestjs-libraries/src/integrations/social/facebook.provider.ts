@@ -976,12 +976,10 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
     const { post_id: storyPostId } = await (
       await this.fetch(
         item.kind === 'video'
-          ? `https://graph.facebook.com/${FACEBOOK_STORY_GRAPH_API_VERSION}/${integration.internalId}/video_stories?upload_phase=finish&video_id=${item.mediaId}${
-              pendingData.madeWithAi ? '&is_ai_generated=true' : ''
-            }&access_token=${accessToken}`
-          : `https://graph.facebook.com/${FACEBOOK_STORY_GRAPH_API_VERSION}/${integration.internalId}/photo_stories?photo_id=${item.mediaId}${
-              pendingData.madeWithAi ? '&is_ai_generated=true' : ''
-            }&access_token=${accessToken}`,
+          // Stories stay on the fork's pinned Graph version, which upstream's
+          // is_ai_generated story flag was never tested on: it is not sent.
+          ? `https://graph.facebook.com/${FACEBOOK_STORY_GRAPH_API_VERSION}/${integration.internalId}/video_stories?upload_phase=finish&video_id=${item.mediaId}&access_token=${accessToken}`
+          : `https://graph.facebook.com/${FACEBOOK_STORY_GRAPH_API_VERSION}/${integration.internalId}/photo_stories?photo_id=${item.mediaId}&access_token=${accessToken}`,
         {
           method: 'POST',
         },
