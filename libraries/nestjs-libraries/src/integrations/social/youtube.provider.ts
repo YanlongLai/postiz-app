@@ -71,6 +71,12 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   // The Analytics API has no lookback limit, so the previous period loads too
   analyticsPreviousPeriod = true;
   dto = YoutubeSettingsDto;
+  // DappGo patch: Google access tokens last one hour and the refresh token
+  // does not rotate. Without a refresh cycle the token was refreshed only by a
+  // publish, so analytics (which never refreshes) saw it expired most of the
+  // time. The cycle keeps it fresh.
+  refreshCron = true;
+
   scopes = [
     'https://www.googleapis.com/auth/userinfo.profile',
     'https://www.googleapis.com/auth/userinfo.email',
@@ -443,7 +449,15 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
     });
 
     if (!(data.items || []).some((p) => p.id === requiredId)) {
-      throw new Error('Channel not found');
+      // DappGo patch: name what the chosen Google account owns, so a reconnect
+      // with the wrong account (a personal one, another brand channel) is
+      // obvious in the message and in the "Connect rejected" log line.
+      const owned = (data.items || []).map((p) => p.id).filter(Boolean);
+      throw new Error(
+        `Channel not found: the chosen Google account owns ${
+          owned.length ? owned.join(', ') : 'no YouTube channel'
+        }, not ${requiredId}. Pick the account or brand account of that channel.`
+      );
     }
 
     const information = await this.fetchPageInformation(accessToken, {
@@ -1126,7 +1140,20 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
       });
 
       return acc;
-    } catch (err) {
+    } catch (err: any) {
+      // DappGo patch: an empty page used to hide every Google error. Log the
+      // status and Google's reason (no token: the request config is not logged).
+      const reason =
+        err?.response?.data?.error?.errors?.[0]?.reason ||
+        err?.response?.data?.error?.status ||
+        err?.code ||
+        'unknown';
+      console.error(
+        `YouTube channel analytics failed for ${id}: status ${
+          err?.response?.status ?? 'none'
+        }, reason ${reason}:`,
+        String(err?.response?.data?.error?.message || err?.message || err).slice(0, 300)
+      );
       return [];
     }
   }

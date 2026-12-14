@@ -75,7 +75,44 @@ export class RefreshIntegrationService {
       integration.rootInternalId
     );
 
+    // DappGo patch: a refresh from anywhere (a publish, a token-error retry)
+    // makes sure the channel's refresh cycle runs, so a cycle that ended
+    // restarts by itself. USE_EXISTING: the cycle calls this method itself and
+    // must never be replaced from inside its own activity.
+    await this.ensureRefreshWorkflow(
+      integration.organizationId,
+      integration.id,
+      socialProvider
+    );
+
     return refresh;
+  }
+
+  public async ensureRefreshWorkflow(
+    orgId: string,
+    id: string,
+    integration: SocialProvider
+  ) {
+    if (!integration.refreshCron) {
+      return false;
+    }
+    try {
+      await this._temporalService.client
+        .getRawClient()
+        ?.workflow.start(`refreshTokenWorkflow`, {
+          workflowId: `refresh_${id}`,
+          args: [{ integrationId: id, organizationId: orgId }],
+          taskQueue: 'main',
+          workflowIdConflictPolicy: 'USE_EXISTING',
+        });
+      return true;
+    } catch (err) {
+      console.warn(
+        `Could not ensure the refresh cycle of integration ${id}:`,
+        (err as Error)?.message || String(err)
+      );
+      return false;
+    }
   }
 
   public async setBetweenSteps(integration: Integration, cause = '') {

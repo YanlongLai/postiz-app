@@ -229,4 +229,45 @@ describe('RefreshIntegrationService', () => {
     expect(database.refreshNeeded).not.toHaveBeenCalled();
     expect(database.informAboutRefreshError).not.toHaveBeenCalled();
   });
+
+  // DappGo patch: a successful refresh makes sure the refresh cycle runs,
+  // without ever replacing a running cycle (it calls refresh() itself).
+  it('starts the refresh cycle with USE_EXISTING after a successful refresh', async () => {
+    const start = jest.fn(async () => ({}));
+    const cycled = new RefreshIntegrationService(
+      { getSocialIntegration: () => ({ ...provider, refreshCron: true }) } as any,
+      database as any,
+      { client: { getRawClient: () => ({ workflow: { start } }) } } as any
+    );
+    provider.refreshToken.mockResolvedValue({ accessToken: 'new', refreshToken: 'old-refresh', expiresIn: 3600 });
+    expect(await cycled.refresh(integration)).toMatchObject({ accessToken: 'new' });
+    expect(start).toHaveBeenCalledWith('refreshTokenWorkflow', {
+      workflowId: 'refresh_integration',
+      args: [{ integrationId: 'integration', organizationId: 'org' }],
+      taskQueue: 'main',
+      workflowIdConflictPolicy: 'USE_EXISTING',
+    });
+  });
+
+  it('a Temporal error never fails the refresh, and providers without a cycle start none', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const start = jest.fn(async () => { throw new Error('temporal down'); });
+    provider.refreshToken.mockResolvedValue({ accessToken: 'new', refreshToken: 'old-refresh', expiresIn: 3600 });
+    const failing = new RefreshIntegrationService(
+      { getSocialIntegration: () => ({ ...provider, refreshCron: true }) } as any,
+      database as any,
+      { client: { getRawClient: () => ({ workflow: { start } }) } } as any
+    );
+    expect(await failing.refresh(integration)).toMatchObject({ accessToken: 'new' });
+    expect(warn).toHaveBeenCalledTimes(1);
+    const none = jest.fn();
+    const noCycle = new RefreshIntegrationService(
+      { getSocialIntegration: () => provider } as any,
+      database as any,
+      { client: { getRawClient: () => ({ workflow: { start: none } }) } } as any
+    );
+    expect(await noCycle.refresh(integration)).toMatchObject({ accessToken: 'new' });
+    expect(none).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
 });
