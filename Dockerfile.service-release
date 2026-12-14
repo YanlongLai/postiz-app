@@ -13,7 +13,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /release/
 COPY apps/backend/package.json /release/apps/backend/
 COPY apps/orchestrator/package.json /release/apps/orchestrator/
 COPY apps/frontend/package.json /release/apps/frontend/
-COPY apps/frontend/scripts/fetch-gtm.mjs /release/apps/frontend/scripts/
+COPY apps/frontend/scripts/fetch-gtm.mjs apps/frontend/scripts/fetch-pixels.mjs /release/apps/frontend/scripts/
 COPY apps/commands/package.json /release/apps/commands/
 COPY apps/sdk/package.json /release/apps/sdk/
 COPY apps/extension/package.json /release/apps/extension/
