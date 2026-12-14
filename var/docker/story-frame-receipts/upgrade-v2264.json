@@ -1,0 +1,7 @@
+{
+  "version": "postiz-v2.26.4",
+  "baseline_sha256": "de8e7f3f0d460b413b6d03020b5df75f5ce6d512014714c907714ecbf4adb30a",
+  "target_sha256": "691e0f528f29b59d60f3eee47342b88fd4a15f1442bfc13f1ff21aedda415d8b",
+  "sql_sha256": "54064d0c0f90ba72df8b8525a0a7d69514e562f028cce17ff40d2ef16dd2e28c",
+  "statement_count": 3
+}

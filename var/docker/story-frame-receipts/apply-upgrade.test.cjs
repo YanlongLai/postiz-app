@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const { mkdtempSync, writeFileSync, readFileSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
-const { CATALOG_SQL, applyV225: applyUpgrade, loadPlan, loadPlanV2261, schemaDigest } = require('./apply-upgrade.cjs');
+const { CATALOG_SQL, applyV225: applyUpgrade, loadPlan, loadPlanV2261, loadPlanV2264, schemaDigest } = require('./apply-upgrade.cjs');
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 const fixture = (t, options = {}) => {
   const directory = mkdtempSync(join(tmpdir(), 'postiz-upgrade-plan-'));
@@ -124,4 +124,34 @@ test('part 1 rejects CONCURRENTLY, destructive SQL and changed bytes', (t) => {
   assert.throws(() => loadPlanV2261(fixture2261(t, { sql: 'ALTER TABLE "Post" DROP COLUMN "x";' })), /sql_invalid/);
   assert.throws(() => loadPlanV2261(fixture2261(t, { plan: { sql_sha256: '0'.repeat(64) } })), /plan_invalid/);
   assert.throws(() => loadPlanV2261(fixture2261(t, { plan: { intermediate_sha256: 'x' } })), /plan_invalid/);
+});
+
+// v2.26.4 plan: additive columns in one transaction, chained onto the v2.26.1 target.
+// Real-database behaviour (apply from v2.25 and from v2.26.1, re-apply, drift) is in
+// the drill on the production Postgres image with a schema-only production copy.
+test('checked-in v2.26.4 plan binds its SQL and chains onto the v2.26.1 target', () => {
+  const v2264 = loadPlanV2264();
+  assert.equal(v2264.plan.version, 'postiz-v2.26.4');
+  assert.equal(v2264.statements.length, 3);
+  assert.equal(v2264.plan.sql_sha256, hash(readFileSync(join(__dirname, 'upgrade-v2264.sql'))));
+  assert.equal(v2264.plan.baseline_sha256, loadPlanV2261().plan.target_sha256);
+  assert(v2264.statements.every((s) => /^ALTER TABLE "(?:User|Credits|Post)" ADD COLUMN/.test(s)));
+});
+const fixture2264 = (t, { sql, plan } = {}) => {
+  const directory = mkdtempSync(join(tmpdir(), 'postiz-upgrade-2264-'));
+  t.after(() => rmSync(directory, { recursive: true }));
+  sql = sql || 'ALTER TABLE "Post" ADD COLUMN "publishedAt" TIMESTAMP(3);';
+  writeFileSync(join(directory, 'upgrade-v2264.sql'), sql);
+  writeFileSync(join(directory, 'upgrade-v2264.json'), JSON.stringify({ version: 'postiz-v2.26.4',
+    baseline_sha256: hash('b'), target_sha256: hash('t'), sql_sha256: hash(sql), statement_count: 1, ...plan }));
+  return directory;
+};
+test('v2.26.4 plan rejects indexes, destructive SQL, changed bytes and a wrong version', (t) => {
+  assert.equal(loadPlanV2264(fixture2264(t)).statements.length, 1);
+  assert.throws(() => loadPlanV2264(fixture2264(t, { sql: 'CREATE INDEX "x" ON "Post"("id");' })), /sql_invalid/);
+  assert.throws(() => loadPlanV2264(fixture2264(t, { sql: 'DROP INDEX "Post_deletedAt_idx";' })), /sql_invalid/);
+  assert.throws(() => loadPlanV2264(fixture2264(t, { sql: 'ALTER TABLE "Post" DROP COLUMN "x";' })), /sql_invalid/);
+  assert.throws(() => loadPlanV2264(fixture2264(t, { plan: { sql_sha256: '0'.repeat(64) } })), /plan_invalid/);
+  assert.throws(() => loadPlanV2264(fixture2264(t, { plan: { version: 'postiz-v2.26.1' } })), /plan_invalid/);
+  assert.throws(() => loadPlanV2264(fixture2264(t, { plan: { statement_count: 2 } })), /sql_invalid/);
 });

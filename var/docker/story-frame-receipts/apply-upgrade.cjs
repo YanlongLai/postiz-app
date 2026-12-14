@@ -74,6 +74,19 @@ function loadPlanV2261(directory = __dirname) {
   return { plan, statements, concurrent, indexNames };
 }
 
+// v2.26.4: additive columns only, one transaction like v2.25.
+function loadPlanV2264(directory = __dirname) {
+  const plan = JSON.parse(readFileSync(join(directory, 'upgrade-v2264.json'), 'utf8'));
+  const sql = readFileSync(join(directory, 'upgrade-v2264.sql'), 'utf8');
+  if (plan.version !== 'postiz-v2.26.4' ||
+      !['baseline_sha256', 'target_sha256', 'sql_sha256'].every((k) => isDigest(plan[k])) ||
+      digest(sql) !== plan.sql_sha256) fail('postiz_upgrade_plan_invalid');
+  const statements = splitStatements(sql);
+  if (statements.length !== plan.statement_count || !statements.length || DESTRUCTIVE_SQL.test(sql) ||
+      /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\b/i.test(sql)) fail('postiz_upgrade_sql_invalid');
+  return { plan, statements, concurrent: [], indexNames: [] };
+}
+
 // Catalog digest with the named indexes left out: the state between part 1
 // (committed) and part 2 (some or none of its indexes built yet).
 async function schemaDigestWithout(db, indexNames) {
@@ -154,20 +167,35 @@ async function applyV2261(db, { apply = false, directory = __dirname } = {}) {
   return result(partOne === 'resumed' ? 'resumed' : 'applied');
 }
 
+async function applyV2264(db, { apply = false, directory = __dirname } = {}) {
+  const { plan, statements } = loadPlanV2264(directory);
+  const status = await applyTransactional(db, plan, statements,
+    async (tx) => (await schemaDigest(tx)) === plan.target_sha256,
+    { apply, lockName: 'dappgo-postiz-upgrade-v2264' });
+  return { status, version: plan.version, sql_sha256: plan.sql_sha256 };
+}
+
 // Plans run in order; a later plan's baseline is the earlier plan's target.
-// A database already past v2.25 skips it instead of failing its baseline.
+// A database already past a plan reports it verified instead of failing its baseline.
 async function applyUpgrade(db, { apply = false, directory = __dirname } = {}) {
+  const v2264 = loadPlanV2264(directory);
   const v2261 = loadPlanV2261(directory);
   const v225 = loadPlan(directory);
-  if (v2261.plan.baseline_sha256 !== v225.plan.target_sha256) fail('postiz_upgrade_plan_chain_invalid');
+  if (v2261.plan.baseline_sha256 !== v225.plan.target_sha256 ||
+      v2264.plan.baseline_sha256 !== v2261.plan.target_sha256) fail('postiz_upgrade_plan_chain_invalid');
+  const verified = (p) => ({ status: 'verified', version: p.plan.version, sql_sha256: p.plan.sql_sha256 });
   const full = await schemaDigest(db);
-  const past225 = full === v2261.plan.target_sha256 ||
+  const past2261 = full === v2264.plan.target_sha256;
+  const past225 = past2261 || full === v2261.plan.target_sha256 ||
     (await schemaDigestWithout(db, v2261.indexNames)) === v2261.plan.intermediate_sha256;
-  const first = past225 ? { status: 'verified', version: v225.plan.version, sql_sha256: v225.plan.sql_sha256 }
-    : await applyV225(db, { apply, directory });
-  const second = await applyV2261(db, { apply, directory });
-  const status = first.status === 'verified' && second.status === 'verified' ? 'verified' : 'applied';
-  return { status, version: v2261.plan.version, plans: [first, second] };
+  const first = past225 ? verified(v225) : await applyV225(db, { apply, directory });
+  const second = past2261
+    ? { ...verified(v2261), concurrent_sql_sha256: v2261.plan.concurrent_sql_sha256 }
+    : await applyV2261(db, { apply, directory });
+  const third = await applyV2264(db, { apply, directory });
+  const plans = [first, second, third];
+  const status = plans.every((p) => p.status === 'verified') ? 'verified' : 'applied';
+  return { status, version: v2264.plan.version, plans };
 }
 
 if (require.main === module) {
@@ -183,5 +211,5 @@ if (require.main === module) {
       .finally(() => db.$disconnect());
   }
 }
-module.exports = { CATALOG_SQL, schemaDigest, schemaDigestWithout, loadPlan, loadPlanV2261,
-  applyV225, applyV2261, applyUpgrade };
+module.exports = { CATALOG_SQL, schemaDigest, schemaDigestWithout, loadPlan, loadPlanV2261, loadPlanV2264,
+  applyV225, applyV2261, applyV2264, applyUpgrade };
