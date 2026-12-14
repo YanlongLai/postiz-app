@@ -163,7 +163,9 @@ export class RefreshIntegrationService {
 
       console.error(
         `Could not refresh ${integration.providerIdentifier} integration ${integration.id}`,
-        refreshError?.message || refreshError || 'no access token returned'
+        // Message only: a provider may throw its parsed response body
+        refreshError?.message ||
+          String(refreshError?.name || 'no access token returned')
       );
 
       // informAboutRefreshError (with the failure cause) already notifies

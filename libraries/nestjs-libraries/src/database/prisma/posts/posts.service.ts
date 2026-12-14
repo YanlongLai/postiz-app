@@ -453,7 +453,12 @@ export class PostsService {
 
     // Analytics is a read: it never refreshes the token or writes to the
     // channel. The refresh cron and the publish path are the only token writers.
-    if (dayjs(getIntegration?.tokenExpiration).isBefore(dayjs())) {
+    // Meta stores a fixed 59-day expiry for page tokens that do not expire
+    // (noRefreshBeforeCall): only a provider rejection counts for them.
+    if (
+      dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) &&
+      !integrationProvider.noRefreshBeforeCall
+    ) {
       console.log(
         `Post analytics skipped for integration ${getIntegration.id}: token expired`
       );
@@ -502,9 +507,9 @@ export class PostsService {
   }
 
   // The channel's latest published posts of the period with each one's
-  // metrics, for the analytics page. Loaded one after another, so a token
-  // refresh made by the first post is reused by the next ones instead of
-  // racing it; each post's metrics are cached like the statistics modal's.
+  // metrics, for the analytics page. Loaded one after another with the stored
+  // token (analytics never refreshes it); each post's metrics are cached like
+  // the statistics modal's.
   async getChannelPostsAnalytics(
     orgId: string,
     integrationId: string,

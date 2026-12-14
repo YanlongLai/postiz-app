@@ -134,4 +134,17 @@ describe('channel analytics never refreshes or writes to the channel', () => {
     expect(provider.analytics).toHaveBeenCalledWith('channel', 'stored-token', 7);
     noWrites();
   });
+
+  it('loads Meta analytics past the stored 59-day expiry (noRefreshBeforeCall)', async () => {
+    tokenExpiration = new Date(Date.now() - 100 * 24 * HOUR);
+    (provider as any).noRefreshBeforeCall = true;
+    provider.analytics.mockResolvedValue(analytics);
+
+    expect(await service.checkAnalytics(org, 'integration', '7')).toEqual(
+      analytics.map((metric: any) => expect.objectContaining(metric))
+    );
+
+    expect(provider.analytics).toHaveBeenCalledTimes(1);
+    noWrites();
+  });
 });

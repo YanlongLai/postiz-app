@@ -770,7 +770,12 @@ export class IntegrationService {
 
     // Analytics is a read: it never refreshes the token or writes to the
     // channel. The refresh cron and the publish path are the only token writers.
-    if (dayjs(getIntegration?.tokenExpiration).isBefore(dayjs())) {
+    // Meta stores a fixed 59-day expiry for page tokens that do not expire
+    // (noRefreshBeforeCall): only a provider rejection counts for them.
+    if (
+      dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) &&
+      !integrationProvider.noRefreshBeforeCall
+    ) {
       console.log(
         `Analytics skipped for integration ${getIntegration.id}: token expired`
       );

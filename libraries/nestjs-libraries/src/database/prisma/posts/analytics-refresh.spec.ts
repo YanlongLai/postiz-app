@@ -163,4 +163,17 @@ describe('post analytics never refreshes or writes to the channel', () => {
     );
     noWrites();
   });
+
+  it('loads Meta analytics past the stored 59-day expiry (noRefreshBeforeCall)', async () => {
+    tokenExpiration = new Date(Date.now() - 100 * 24 * HOUR);
+    (provider as any).noRefreshBeforeCall = true;
+    provider.postAnalytics.mockResolvedValue(analytics);
+
+    expect(await service.checkPostAnalytics('org', 'post', 7)).toEqual(
+      analytics.map((metric: any) => expect.objectContaining(metric))
+    );
+
+    expect(provider.postAnalytics).toHaveBeenCalledTimes(1);
+    noWrites();
+  });
 });
