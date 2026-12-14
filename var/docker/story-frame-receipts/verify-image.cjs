@@ -12,6 +12,7 @@ assert.equal(operator.MIGRATION_SHA256, createHash('sha256').update(migration).d
 assert.equal(typeof operator.applyReceiptSchema, 'function');
 const upgrade = require('./apply-upgrade.cjs');
 assert.equal(upgrade.loadPlan().plan.version, 'postiz-v2.25.0');
+assert.equal(upgrade.loadPlanV2261().plan.version, 'postiz-v2.26.1');
 require('./verify-frontend-routes.cjs');
 assert.equal(process.version, 'v22.23.4');
 assert.equal(execFileSync('pnpm', ['--version'], { encoding: 'utf8' }).trim(), '10.6.1');
