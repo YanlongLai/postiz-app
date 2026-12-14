@@ -25,6 +25,11 @@ module.exports = {
     '^@gitroom/helpers/(.*)$': '<rootDir>/libraries/helpers/src/$1',
     '^@gitroom/nestjs-libraries/(.*)$': '<rootDir>/libraries/nestjs-libraries/src/$1',
     '^@gitroom/orchestrator/(.*)$': '<rootDir>/apps/orchestrator/src/$1',
+    '^@gitroom/backend/(.*)$': '<rootDir>/apps/backend/src/$1',
+    // v2.26.1 services load these at import time; no spec here calls them.
+    // Stubbed so the lane stays light (see stubs/unused-module.js).
+    '^(@aws-sdk/client-kms|@aws-sdk/client-sesv2|resend|nodemailer|@sentry/nestjs|jsonwebtoken|bcrypt|evp_bytestokey)$':
+      path.join(__dirname, 'stubs/$1.js'),
   },
   testMatch: [
     '<rootDir>/libraries/nestjs-libraries/src/integrations/social/*.(spec|test).ts',
@@ -40,7 +45,7 @@ module.exports = {
   ],
   testPathIgnorePatterns: [
     '/node_modules/',
-    // Needs packages this lane does not install (twitter-text, @sentry/nestjs)
+    // Needs packages this lane does not install
     '/database/prisma/posts/story-frame-receipts\\.spec\\.ts$',
   ],
 };
