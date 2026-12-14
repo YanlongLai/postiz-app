@@ -35,6 +35,7 @@ import {
   isInstagramTransientMediaError,
   isMetaTransientError,
   metaGraphErrorIsTransient,
+  metaRetryUnsafe,
 } from './post.activity';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { InstagramProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.provider';
@@ -111,7 +112,7 @@ function setup(Provider: any = InstagramProvider) {
     .mockResolvedValue(undefined);
   const run = () => activity.postSocialPending(integration, [{ ...row }]);
   const runBlocking = () => activity.postSocial(integration, [{ ...row }]);
-  return { provider, integration, service, publish, lookup, run, runBlocking };
+  return { provider, integration, service, publish, lookup, run, runBlocking, activity };
 }
 
 beforeEach(() => {
@@ -392,5 +393,65 @@ describe('Meta transient Graph errors (Facebook and Instagram)', () => {
     expect(metaGraphErrorIsTransient('{"error":{"message":"m","code":2,"fbtrace')).toBe(true);
     expect(metaGraphErrorIsTransient('{"error":{"message":"m","code":21')).toBe(false);
     expect(metaGraphErrorIsTransient('{"error":{"message":"m","code":100,"fbt')).toBe(false);
+  });
+
+  it('a Facebook video is never retried (published at once, a lookup may miss it)', async () => {
+    expect(metaRetryUnsafe('facebook', [{ media: [{ path: 'https://cdn.example/v.MP4' }] }])).toBe(true);
+    expect(metaRetryUnsafe('facebook', [{ media: [{ path: 'https://cdn.example/a.jpg' }] }])).toBe(false);
+    expect(metaRetryUnsafe('instagram', [{ media: [{ path: 'https://cdn.example/v.mp4' }] }])).toBe(false);
+
+    const { activity, integration, lookup } = setup(FacebookProvider);
+    const error = graphFailure('facebook', FB_CODE_2);
+    const send = jest.fn().mockRejectedValueOnce(error).mockResolvedValueOnce(published);
+    await expect(
+      (activity as any).withInstagramMediaRetry(
+        integration,
+        [{ id: 'post', message: 'Video', settings: {}, media: [{ path: 'https://cdn.example/v.mp4' }] }],
+        true,
+        send
+      )
+    ).rejects.toBe(error);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+
+    // the same failure on a photo post is retried
+    const photo = jest.fn().mockRejectedValueOnce(error).mockResolvedValueOnce(published);
+    await expect(
+      (activity as any).withInstagramMediaRetry(
+        integration,
+        [{ id: 'post', message: 'Photo', settings: {}, media: [{ path: 'https://cdn.example/a.jpg' }] }],
+        true,
+        photo
+      )
+    ).resolves.toEqual(published);
+    expect(photo).toHaveBeenCalledTimes(2);
+  });
+
+  it('end to end: the real Facebook lookup finds the post Meta created, so it is never sent again', async () => {
+    const { provider, publish, lookup, service, run } = setup(FacebookProvider);
+    lookup.mockRestore();
+    const graph = jest.spyOn(provider as any, 'fetch').mockImplementation(async () => ({
+      json: async () => ({
+        data: [
+          {
+            id: 'page_777',
+            message: 'Hello world',
+            created_time: new Date().toISOString(),
+            permalink_url: 'https://www.facebook.com/page_777',
+          },
+        ],
+      }),
+    }) as any);
+    publish.mockRejectedValueOnce(graphFailure('facebook', FB_CODE_2));
+    await expect(run()).resolves.toEqual([
+      expect.objectContaining({ postId: 'page_777' }),
+    ]);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(String(graph.mock.calls[0][0])).toContain('/published_posts');
+    expect(service.updatePost).toHaveBeenCalledWith(
+      'post',
+      'page_777',
+      'https://www.facebook.com/page_777'
+    );
   });
 });

@@ -1,3 +1,4 @@
+import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 import { Injectable } from '@nestjs/common';
 import {
   Activity,
@@ -110,6 +111,21 @@ export function metaGraphErrorIsTransient(body: unknown) {
       /"error"\s*:\s*\{[^{}]*"code"\s*:\s*[12]\s*[,}]/.test(body)
     );
   }
+}
+
+// A Facebook mp4 goes to /videos with published:true, visible at once, and
+// published_posts may not list it while it processes: a lookup could miss it
+// and a retry would upload it twice. Those posts are never retried.
+export function metaRetryUnsafe(
+  providerIdentifier: string,
+  posts: { media?: { path?: string }[] }[]
+) {
+  return (
+    providerIdentifier === 'facebook' &&
+    posts.some((post) =>
+      (post.media || []).some((media) => hasExtension(media?.path, 'mp4'))
+    )
+  );
 }
 
 export function isMetaTransientError(providerIdentifier: string, err: unknown) {
@@ -698,9 +714,12 @@ export class PostActivity {
     );
 
     setHeartbeatDetails(`${integration.providerIdentifier}: publish`);
-    // Only the pending path is retried: postPending creates invisible
-    // containers, while the blocking post() of old workflow versions publishes
-    // inside this activity and must never run twice.
+    // Only the pending path is retried; the blocking post() of old workflow
+    // versions must never run twice. Instagram's postPending creates invisible
+    // containers (media_publish runs later in finalizePost), but Facebook's
+    // publishes feed posts and videos synchronously: there a retry is safe
+    // only because the post-exists lookup runs first, and Facebook videos,
+    // which that lookup may not list while they process, are not retried.
     const postNow = await this.withInstagramMediaRetry(
       integration,
       mappedPosts,
@@ -778,6 +797,7 @@ export class PostActivity {
           Date.now() - startedAt + INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry] >
             INSTAGRAM_MEDIA_RETRY_BUDGET_MS ||
           !isMetaTransientError(integration.providerIdentifier, err) ||
+          metaRetryUnsafe(integration.providerIdentifier, mappedPosts) ||
           !provider.findRecentPublication
         ) {
           throw err;
