@@ -33,6 +33,8 @@ import {
   INSTAGRAM_TRANSIENT_MEDIA_ERRORS,
   PostActivity,
   isInstagramTransientMediaError,
+  isMetaTransientError,
+  metaGraphErrorIsTransient,
 } from './post.activity';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { InstagramProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.provider';
@@ -213,7 +215,7 @@ describe('Instagram transient media retry', () => {
     expect(publish).toHaveBeenCalledTimes(2);
   });
 
-  it('other providers are untouched', async () => {
+  it("Instagram's messages alone do not make a Facebook error transient", async () => {
     const { publish, run } = setup(FacebookProvider);
     const error = failure(INSTAGRAM_TRANSIENT_MEDIA_ERRORS[0]);
     publish.mockRejectedValueOnce(error);
@@ -274,5 +276,121 @@ describe('Instagram transient media retry limits', () => {
     expect(publish).toHaveBeenCalledTimes(3);
     expect(service.updateTags).toHaveBeenCalledTimes(1);
     expect(service.updateMedia).toHaveBeenCalledTimes(1);
+  });
+});
+
+// 2026-12-13: four Facebook/Instagram legs failed on Graph errors that Meta
+// itself marks temporary (FB code 2 is_transient on "upload images slides",
+// IG code 1 "unknown error"). Same bounded retry, matched on the Graph fields.
+const FB_CODE_2 =
+  '{"error":{"message":"An unexpected error has occurred. Please retry your request later.","type":"OAuthException","is_transient":true,"code":2,"fbtrace_id":"x"}}';
+const IG_CODE_1 =
+  '{"error":{"message":"An unknown error has occurred.","type":"OAuthException","code":1,"fbtrace_id":"x"}}';
+const graphFailure = (identifier: string, json: string) =>
+  new BadBody(identifier, json, '{}', 'Unknown Error');
+
+describe('Meta transient Graph errors (Facebook and Instagram)', () => {
+  it('Facebook code 2 with is_transient is retried after 3 minutes once nothing is live', async () => {
+    const { publish, lookup, run } = setup(FacebookProvider);
+    publish
+      .mockRejectedValueOnce(graphFailure('facebook', FB_CODE_2))
+      .mockResolvedValueOnce(published);
+    await expect(run()).resolves.toEqual([
+      expect.objectContaining({ id: 'post', status: 'pending' }),
+    ]);
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(timer).toHaveBeenCalledWith(INSTAGRAM_MEDIA_RETRY_DELAYS_MS[0]);
+  });
+
+  it('Instagram code 1 "unknown error" is retried', async () => {
+    const { publish, run } = setup(InstagramProvider);
+    publish
+      .mockRejectedValueOnce(graphFailure('instagram', IG_CODE_1))
+      .mockResolvedValueOnce(published);
+    await expect(run()).resolves.toEqual([
+      expect.objectContaining({ id: 'post', status: 'pending' }),
+    ]);
+    expect(publish).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries at most twice, then fails with the original error', async () => {
+    const { publish, run } = setup(FacebookProvider);
+    const error = graphFailure('facebook', FB_CODE_2);
+    publish.mockRejectedValue(error);
+    await expect(run()).rejects.toBe(error);
+    expect(publish).toHaveBeenCalledTimes(3);
+  });
+
+  it('a Facebook post that is already live is recorded, never created again', async () => {
+    const { publish, lookup, service, run } = setup(FacebookProvider);
+    publish.mockRejectedValueOnce(graphFailure('facebook', FB_CODE_2));
+    lookup.mockResolvedValueOnce({
+      id: 'post',
+      postId: 'page_123',
+      releaseURL: 'https://www.facebook.com/page_123',
+      status: 'success',
+    } as any);
+    await expect(run()).resolves.toEqual([
+      expect.objectContaining({ postId: 'page_123' }),
+    ]);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(service.updatePost).toHaveBeenCalledWith(
+      'post',
+      'page_123',
+      'https://www.facebook.com/page_123'
+    );
+  });
+
+  it('a failed check ends the retries with the original error', async () => {
+    const { publish, lookup, run } = setup(FacebookProvider);
+    const error = graphFailure('facebook', FB_CODE_2);
+    publish.mockRejectedValueOnce(error);
+    lookup.mockRejectedValueOnce(new Error('lookup failed'));
+    await expect(run()).rejects.toBe(error);
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('other Graph errors are not retried', async () => {
+    for (const json of [
+      '{"error":{"message":"Invalid parameter","type":"OAuthException","code":100}}',
+      '{"error":{"message":"Error validating access token","type":"OAuthException","code":190}}',
+      '{"error":{"message":"(#4) Application request limit reached","code":4,"is_transient":false}}',
+      '{"error":{"message":"x","code":12}}',
+      '{}',
+      'not json',
+    ]) {
+      const { publish, run } = setup(FacebookProvider);
+      const error = graphFailure('facebook', json);
+      publish.mockRejectedValueOnce(error);
+      await expect(run()).rejects.toBe(error);
+      expect(publish).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('the blocking post() of old workflow versions is never retried', async () => {
+    const { publish, runBlocking } = setup(FacebookProvider);
+    const error = graphFailure('facebook', FB_CODE_2);
+    publish.mockRejectedValueOnce(error);
+    await expect(runBlocking()).rejects.toBe(error);
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('only Facebook and Instagram channels, only bad_body failures', () => {
+    expect(isMetaTransientError('facebook', graphFailure('facebook', FB_CODE_2))).toBe(true);
+    expect(isMetaTransientError('instagram-standalone', graphFailure('x', IG_CODE_1))).toBe(true);
+    for (const provider of ['linkedin', 'linkedin-page', 'threads', 'youtube', 'tiktok', 'x']) {
+      expect(isMetaTransientError(provider, graphFailure(provider, FB_CODE_2))).toBe(false);
+    }
+    expect(
+      isMetaTransientError('facebook', new RefreshToken('facebook', FB_CODE_2, '{}'))
+    ).toBe(false);
+  });
+
+  it('reads the fields from a truncated body', () => {
+    expect(metaGraphErrorIsTransient(FB_CODE_2.slice(0, 140))).toBe(true);
+    expect(metaGraphErrorIsTransient('{"error":{"message":"m","code":2,"fbtrace')).toBe(true);
+    expect(metaGraphErrorIsTransient('{"error":{"message":"m","code":21')).toBe(false);
+    expect(metaGraphErrorIsTransient('{"error":{"message":"m","code":100,"fbt')).toBe(false);
   });
 });

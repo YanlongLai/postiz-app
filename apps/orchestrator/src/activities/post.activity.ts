@@ -83,6 +83,48 @@ export function isInstagramTransientMediaError(
   );
 }
 
+// Meta Graph also marks some failures as temporary in the response itself:
+// `is_transient: true`, or error code 1 ("unknown error") / 2 ("service
+// temporarily unavailable"). On 2026-12-13 four Facebook and Instagram legs
+// failed this way (FB code 2 is_transient on "upload images slides", IG code
+// 1) and, as bad_body, were never retried. They get the same bounded retry as
+// the Instagram messages above, on Facebook and Instagram only, matched on the
+// Graph error fields rather than on message text.
+const META_RETRY_PROVIDERS = ['facebook', ...INSTAGRAM_PROVIDERS];
+const META_TRANSIENT_CODES = [1, 2];
+
+export function metaGraphErrorIsTransient(body: unknown) {
+  if (typeof body !== 'string' || !body) return false;
+  try {
+    const error = JSON.parse(body)?.error;
+    return (
+      !!error &&
+      typeof error === 'object' &&
+      (error.is_transient === true ||
+        META_TRANSIENT_CODES.includes(Number(error.code)))
+    );
+  } catch {
+    // BadBody truncates long bodies; read the fields from the raw text
+    return (
+      /"is_transient"\s*:\s*true/.test(body) ||
+      /"error"\s*:\s*\{[^{}]*"code"\s*:\s*[12]\s*[,}]/.test(body)
+    );
+  }
+}
+
+export function isMetaTransientError(providerIdentifier: string, err: unknown) {
+  if (
+    !META_RETRY_PROVIDERS.includes(providerIdentifier) ||
+    !(err instanceof BadBody)
+  ) {
+    return false;
+  }
+  return (
+    isInstagramTransientMediaError(providerIdentifier, err) ||
+    metaGraphErrorIsTransient((err as any).details?.[0]?.json)
+  );
+}
+
 // Drops fields the workflow and downstream activities never read — biggest wins are `error` (grows per retry) and `childrenPost` (Prisma side-loads it on every recursive row).
 function slimPost(post: any) {
   if (!post) return post;
@@ -711,8 +753,8 @@ export class PostActivity {
     return postNow;
   }
 
-  // Bounded retry of an Instagram "please try again" media failure (see
-  // INSTAGRAM_TRANSIENT_MEDIA_ERRORS). Before each retry it reads the account's
+  // Bounded retry of a temporary Meta failure on Facebook or Instagram (see
+  // isMetaTransientError). Before each retry it reads the account's
   // recent media: a post that exists is returned as published, and a failed
   // read ends the retries with the original error - never a blind second create.
   private async withInstagramMediaRetry(
@@ -735,10 +777,7 @@ export class PostActivity {
           retry >= INSTAGRAM_MEDIA_RETRY_DELAYS_MS.length ||
           Date.now() - startedAt + INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry] >
             INSTAGRAM_MEDIA_RETRY_BUDGET_MS ||
-          !isInstagramTransientMediaError(
-            integration.providerIdentifier,
-            err
-          ) ||
+          !isMetaTransientError(integration.providerIdentifier, err) ||
           !provider.findRecentPublication
         ) {
           throw err;
