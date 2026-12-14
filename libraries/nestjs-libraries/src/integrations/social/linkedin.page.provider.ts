@@ -147,6 +147,7 @@ export class LinkedinPageProvider
   }
   override name = 'LinkedIn Page';
   override isBetweenSteps = true;
+  multiAdd = true;
   pageRequiredToPost = true;
   override refreshWait = true;
   // LinkedIn keeps 12 months of statistics, so the previous period loads too
@@ -857,8 +858,10 @@ export class LinkedinPageProvider
           body: JSON.stringify({
             actor: `urn:li:organization:${integration.internalId}`,
             object: id,
+            // a comment is plain text, the escaping of fixText is only for the
+            // little text of a post and would be published as is (\_ in links)
             message: {
-              text: this.fixText(fields.post),
+              text: fields.post,
             },
           }),
         }
