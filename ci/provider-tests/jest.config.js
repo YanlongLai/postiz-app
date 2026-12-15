@@ -42,6 +42,7 @@ module.exports = {
     // @temporalio/{client,common,worker,workflow} at import time: those pins in
     // package.json are needed even though no spec imports them directly.
     '<rootDir>/apps/orchestrator/src/activities/*.(spec|test).ts',
+    '<rootDir>/apps/orchestrator/src/workflows/*.(spec|test).ts',
   ],
   testPathIgnorePatterns: [
     '/node_modules/',

@@ -17,6 +17,7 @@ export * from './digest.email.workflow.v2';
 export * from './missing.post.workflow';
 export * from './send.email.workflow';
 export * from './refresh.token.workflow';
+export * from './refresh.token.workflow.v2';
 export * from './streak.workflow';
 export * from './generate.video.workflow';
 export * from './process.media.workflow';
