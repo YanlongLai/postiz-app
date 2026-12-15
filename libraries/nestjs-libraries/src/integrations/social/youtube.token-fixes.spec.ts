@@ -9,7 +9,8 @@ jest.mock('googleapis', () => ({
     youtubeAnalytics: () => ({ reports: { query: mockReportsQuery } }),
     oauth2: () => ({}),
   },
-}));
+  // Virtual: the slim CI lane (ci/provider-tests) does not install googleapis.
+}), { virtual: true });
 
 import { YoutubeProvider } from './youtube.provider';
 
