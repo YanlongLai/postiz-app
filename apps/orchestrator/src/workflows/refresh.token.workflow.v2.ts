@@ -6,13 +6,16 @@ import {
 } from '@temporalio/workflow';
 import { IntegrationsActivity } from '@gitroom/orchestrator/activities/integrations.activity';
 
-const { getIntegrationsById, refreshTokenForCycle } =
+// No attempt limit: an outage of any length, or an old worker that does not
+// know the activity, delays a refresh and never ends the cycle. A definitive
+// OAuth answer does not throw, and a deleted or flagged channel returns false.
+const { refreshCycleState, refreshTokenForCycle } =
   proxyActivities<IntegrationsActivity>({
     startToCloseTimeout: '10 minute',
     retry: {
-      maximumAttempts: 3,
-      backoffCoefficient: 1,
       initialInterval: '2 minutes',
+      backoffCoefficient: 2,
+      maximumInterval: '30 minutes',
     },
   });
 
@@ -23,22 +26,15 @@ const { getIntegrationsById, refreshTokenForCycle } =
 // Cycles of the first type keep running their own code, untouched.
 //
 // Against the first version:
-// - it refreshes through its own activity (refreshTokenForCycle), which returns
-//   only a boolean (no new tokens in the history) and throws on a passing
-//   provider error instead of flagging the channel;
+// - its activities take ids and return a flag and an expiry time, so no token
+//   enters the history; a passing provider error is retried and never flags
+//   the channel;
 // - a token already expired when the cycle starts or wakes is refreshed now
 //   instead of ending the cycle (one attempt: if the expiry did not move, the
 //   cycle ends);
 // - YouTube wakes hourly, so the cycle continues as new every 24 passes (or
 //   when Temporal suggests it) to keep its history bounded.
 const CYCLE_PASSES_PER_RUN = 24;
-
-type Channel = Awaited<ReturnType<IntegrationsActivity['getIntegrationsById']>>;
-const stopped = (integration: Channel) =>
-  !integration ||
-  integration.deletedAt ||
-  integration.inBetweenSteps ||
-  integration.refreshNeeded;
 
 export async function refreshTokenWorkflowV2({
   organizationId,
@@ -49,19 +45,16 @@ export async function refreshTokenWorkflowV2({
 }) {
   let passes = 0;
   while (true) {
-    let integration = await getIntegrationsById(integrationId, organizationId);
-    if (stopped(integration)) {
+    const { live, expiresAt } = await refreshCycleState(integrationId, organizationId);
+    if (!live) {
       return false;
     }
 
-    const left = new Date(integration.tokenExpiration).getTime() - Date.now();
+    const left = expiresAt - Date.now();
     if (left <= 0) {
-      await refreshTokenForCycle(integration);
-      const after = await getIntegrationsById(integrationId, organizationId);
-      if (
-        stopped(after) ||
-        new Date(after.tokenExpiration).getTime() <= Date.now()
-      ) {
+      await refreshTokenForCycle(integrationId, organizationId);
+      const after = await refreshCycleState(integrationId, organizationId);
+      if (!after.live || after.expiresAt <= Date.now()) {
         return false;
       }
       continue;
@@ -69,13 +62,9 @@ export async function refreshTokenWorkflowV2({
 
     await sleep(left);
 
-    // while we were sleeping, the integration might have been deleted
-    integration = await getIntegrationsById(integrationId, organizationId);
-    if (stopped(integration)) {
-      return false;
-    }
-
-    await refreshTokenForCycle(integration);
+    // false: while we were sleeping the channel was deleted or flagged, or its
+    // refresh token is dead. The next pass reads the state and ends the cycle.
+    await refreshTokenForCycle(integrationId, organizationId);
     passes += 1;
     if (
       passes >= CYCLE_PASSES_PER_RUN ||

@@ -23,15 +23,36 @@ export class IntegrationsActivity {
     );
   }
 
-  // DappGo patch: the refresh cycle's own activity (the cycle used the
-  // publish path's refreshToken). Returns only whether the refresh worked,
-  // never the tokens: an activity result is stored in the workflow history.
-  // A passing provider error is thrown (Temporal retries it) instead of
-  // flagging the channel; only a definitive OAuth answer flags it.
+  // DappGo patch: the two activities of refreshTokenWorkflowV2. Inputs and
+  // results are stored in the workflow history, so they carry ids, a flag and
+  // an expiry time, never the channel row with its tokens.
   @ActivityMethod()
-  async refreshTokenForCycle(integration: Integration): Promise<boolean> {
+  async refreshCycleState(
+    id: string,
+    orgId: string
+  ): Promise<{ live: boolean; expiresAt: number }> {
+    const integration = await this._integrationService.getIntegrationById(orgId, id);
+    return {
+      live:
+        !!integration &&
+        !integration.deletedAt &&
+        !integration.inBetweenSteps &&
+        !integration.refreshNeeded,
+      expiresAt: integration?.tokenExpiration?.getTime() ?? 0,
+    };
+  }
+
+  // A passing provider error is thrown (Temporal retries it) instead of
+  // flagging the channel; only a definitive OAuth answer flags it. The channel
+  // is read here on every attempt, so a retry never uses old tokens and ends
+  // when the channel was deleted or flagged meanwhile.
+  @ActivityMethod()
+  async refreshTokenForCycle(id: string, orgId: string): Promise<boolean> {
+    if (!(await this.refreshCycleState(id, orgId)).live) {
+      return false;
+    }
     return !!(await this._refreshIntegrationService.refresh(
-      await this._integrationService.decryptTokens(integration),
+      await this._integrationService.getIntegrationById(orgId, id),
       '',
       { cycle: true }
     ));

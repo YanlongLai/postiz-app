@@ -312,6 +312,15 @@ describe('RefreshIntegrationService', () => {
     expect(database.refreshNeeded).toHaveBeenCalledWith('org', 'integration');
   });
 
+  it('the refresh cycle keeps the stored picture instead of storing another copy', async () => {
+    provider.refreshToken.mockResolvedValue({ accessToken: 'new-a', refreshToken: 'new-r', expiresIn: 3600 });
+    const withPicture = { ...integration, picture: 'https://example.com/p.png' };
+    await service.refresh(withPicture, '', { cycle: true });
+    expect(database.createOrUpdateIntegration.mock.calls.at(-1)[4]).toBeUndefined();
+    await service.refresh(withPicture);
+    expect(database.createOrUpdateIntegration.mock.calls.at(-1)[4]).toBe('https://example.com/p.png');
+  });
+
   it('at boot it starts a cycle for every live channel of a provider with one', async () => {
     const start = jest.fn(async () => ({}));
     database.liveIntegrationsOf = jest.fn(async () => [

@@ -118,7 +118,9 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
         !socialProvider.isPageId?.(integration.rootInternalId || ''),
       integration.organizationId,
       integration.name,
-      integration.picture!,
+      // the cycle keeps the stored picture: passing it stores another copy of
+      // the file on every refresh, hourly for YouTube
+      options.cycle ? undefined : integration.picture!,
       'social',
       integration.internalId,
       integration.providerIdentifier,
