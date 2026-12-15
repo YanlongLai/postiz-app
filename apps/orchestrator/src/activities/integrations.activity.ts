@@ -23,6 +23,20 @@ export class IntegrationsActivity {
     );
   }
 
+  // DappGo patch: the refresh cycle's own activity (the cycle used the
+  // publish path's refreshToken). Returns only whether the refresh worked,
+  // never the tokens: an activity result is stored in the workflow history.
+  // A passing provider error is thrown (Temporal retries it) instead of
+  // flagging the channel; only a definitive OAuth answer flags it.
+  @ActivityMethod()
+  async refreshTokenForCycle(integration: Integration): Promise<boolean> {
+    return !!(await this._refreshIntegrationService.refresh(
+      await this._integrationService.decryptTokens(integration),
+      '',
+      { cycle: true }
+    ));
+  }
+
   @ActivityMethod()
   async encryptStoredTokens(afterId?: string) {
     return this._integrationService.encryptStoredTokens(afterId);

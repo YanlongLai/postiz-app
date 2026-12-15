@@ -86,6 +86,21 @@ export class IntegrationRepository {
     });
   }
 
+  // DappGo patch: live channels of the given providers, ids only (no tokens),
+  // for starting their refresh cycles at boot.
+  liveIntegrationsOf(providers: string[]) {
+    return this._integration.model.integration.findMany({
+      where: {
+        providerIdentifier: { in: providers },
+        deletedAt: null,
+        disabled: false,
+        refreshNeeded: false,
+        inBetweenSteps: false,
+      },
+      select: { id: true, organizationId: true, providerIdentifier: true },
+    });
+  }
+
   async checkPreviousConnections(org: string, id: string) {
     // Deleted accounts keep their integrations with an md5 hashed
     // rootInternalId, so match both the raw id and its hash to still catch
