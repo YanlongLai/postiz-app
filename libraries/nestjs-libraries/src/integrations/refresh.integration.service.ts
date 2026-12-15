@@ -138,7 +138,8 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
     // DappGo patch: a refresh from anywhere (a publish, a token-error retry)
     // makes sure the channel's refresh cycle runs, so a cycle that ended
     // restarts by itself. USE_EXISTING: the cycle calls this method itself and
-    // must never be replaced from inside its own activity. Not awaited: a slow
+    // must never be replaced from inside its own activity, and a channel whose
+    // first-version cycle still runs keeps it (both share the workflow id). Not awaited: a slow
     // Temporal call never delays a refresh.
     void this.ensureRefreshWorkflow(
       integration.organizationId,
@@ -160,7 +161,7 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
     try {
       const client = this._temporalService?.client?.getRawClient?.();
       if (!client) return false;
-      await client.workflow.start(`refreshTokenWorkflow`, {
+      await client.workflow.start(`refreshTokenWorkflowV2`, {
           workflowId: `refresh_${id}`,
           args: [{ integrationId: id, organizationId: orgId }],
           taskQueue: 'main',
@@ -192,7 +193,7 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
 
     return this._temporalService.client
       .getRawClient()
-      ?.workflow.start(`refreshTokenWorkflow`, {
+      ?.workflow.start(`refreshTokenWorkflowV2`, {
         workflowId: `refresh_${id}`,
         args: [{integrationId: id, organizationId: orgId}],
         taskQueue: 'main',

@@ -251,7 +251,7 @@ describe('RefreshIntegrationService', () => {
     provider.refreshToken.mockResolvedValue({ accessToken: 'new', refreshToken: 'old-refresh', expiresIn: 3600 });
     expect(await cycled.refresh(integration)).toMatchObject({ accessToken: 'new' });
     await flush();
-    expect(start).toHaveBeenCalledWith('refreshTokenWorkflow', {
+    expect(start).toHaveBeenCalledWith('refreshTokenWorkflowV2', {
       workflowId: 'refresh_integration',
       args: [{ integrationId: 'integration', organizationId: 'org' }],
       taskQueue: 'main',
