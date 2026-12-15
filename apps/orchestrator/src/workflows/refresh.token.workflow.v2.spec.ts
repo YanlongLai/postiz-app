@@ -70,6 +70,7 @@ describe('refreshTokenWorkflowV2', () => {
   it('never gives up on a passing error: no attempt limit, at most 30 minutes between attempts', () => {
     expect(mockOptions.retry.maximumAttempts).toBeUndefined();
     expect(mockOptions.retry.maximumInterval).toBe('30 minutes');
+    expect(mockOptions.retry.initialInterval).toBe('10 seconds');
   });
 
   it('is exported next to the first version, whose file has none of its changes', () => {

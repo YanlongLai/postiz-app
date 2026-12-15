@@ -13,7 +13,9 @@ const { refreshCycleState, refreshTokenForCycle } =
   proxyActivities<IntegrationsActivity>({
     startToCloseTimeout: '10 minute',
     retry: {
-      initialInterval: '2 minutes',
+      // short at first: while an old pod still polls, it may take and fail
+      // several attempts in a row (seen in the rollout rehearsal)
+      initialInterval: '10 seconds',
       backoffCoefficient: 2,
       maximumInterval: '30 minutes',
     },
