@@ -22,10 +22,13 @@ import { timer } from '@gitroom/helpers/utils/timer';
 const DEFINITIVE_REFRESH_ERROR =
   /invalid_grant|unauthorized_client|deleted_client|No refresh token is set|token (?:has been )?(?:expired or )?revoked|refresh token (?:is )?(?:invalid|expired)|Error validating access token|has not authorized application|"code"\s*:\s*190\b/i;
 // DappGo patch: a bare OAuthException (no code 190) is also what Meta answers
-// during a passing outage. The cycle retries it, and counts it as final only
-// from this attempt on (retries after 10, 20, 40, 80 s: about 2.5 minutes).
+// during a passing outage. In the cycle, the refresh call is repeated within
+// the same attempt (after 10 s, then 30 s); only a third bare OAuthException
+// in a row counts as final. Meta marks passing errors is_transient or answers
+// with a rate-limit code: those are never final.
 const BARE_OAUTH_EXCEPTION = /OAuthException/i;
-export const BARE_OAUTH_FINAL_ATTEMPT = 5;
+const META_PASSING_ERROR = /"is_transient"\s*:\s*true|"code"\s*:\s*(?:1|2|4|17|32|341|613)\b/i;
+export const BARE_OAUTH_WAITS_MS = [10_000, 30_000];
 const refreshErrorText = (err: any) =>
   [
     err?.message,
@@ -36,13 +39,13 @@ const refreshErrorText = (err: any) =>
   ]
     .filter((part) => typeof part === 'string' && part)
     .join(' ');
-export const isDefinitiveRefreshError = (err: any, attempt = 1) => {
+export const isDefinitiveRefreshError = (err: any) => {
   if (err?.type === 'refresh_token' || err?.type === 'disconnect') return true;
+  return DEFINITIVE_REFRESH_ERROR.test(refreshErrorText(err));
+};
+const isBareOAuthError = (err: any) => {
   const text = refreshErrorText(err);
-  return (
-    DEFINITIVE_REFRESH_ERROR.test(text) ||
-    (attempt >= BARE_OAUTH_FINAL_ATTEMPT && BARE_OAUTH_EXCEPTION.test(text))
-  );
+  return BARE_OAUTH_EXCEPTION.test(text) && !META_PASSING_ERROR.test(text);
 };
 
 @Injectable()
@@ -86,7 +89,7 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
   async refresh(
     integration: Integration,
     cause = '',
-    options: { cycle?: boolean; attempt?: number } = {}
+    options: { cycle?: boolean } = {}
   ): Promise<false | AuthTokenDetails> {
     const socialProvider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
@@ -217,29 +220,45 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
     integration: Integration,
     socialProvider: SocialProvider,
     cause = '',
-    options: { cycle?: boolean; attempt?: number } = {}
+    options: { cycle?: boolean } = {}
   ): Promise<AuthTokenDetails | false> {
     let refreshError: any = undefined;
     // DappGo patch: without a refresh token the provider can only fail, and
     // the cycle would retry that every 30 minutes without telling anyone.
     // Count it as final: the channel is flagged and its owner told once.
-    const refresh: false | AuthTokenDetails = !integration.refreshToken
-      ? ((refreshError = {
-          type: 'refresh_token',
-          message: 'No refresh token is stored for this channel',
-        }),
-        false)
-      : await socialProvider
-          .refreshToken(integration.refreshToken)
-          .catch((err) => {
-            refreshError = err;
-            return false as const;
-          });
+    const call = () =>
+      socialProvider
+        .refreshToken(integration.refreshToken)
+        .then((result) => {
+          refreshError = undefined;
+          return result;
+        })
+        .catch((err) => {
+          refreshError = err;
+          return false as const;
+        });
+    let refresh: false | AuthTokenDetails = false;
+    if (!integration.refreshToken) {
+      refreshError = {
+        type: 'refresh_token',
+        message: 'No refresh token is stored for this channel',
+      };
+    } else {
+      refresh = await call();
+      if (options.cycle) {
+        for (const wait of BARE_OAUTH_WAITS_MS) {
+          if (!refreshError || !isBareOAuthError(refreshError)) break;
+          await timer(wait);
+          refresh = await call();
+        }
+      }
+    }
 
     if (
       options.cycle &&
       refreshError &&
-      !isDefinitiveRefreshError(refreshError, options.attempt)
+      !isDefinitiveRefreshError(refreshError) &&
+      !isBareOAuthError(refreshError)
     ) {
       throw new Error(
         `Refresh of ${integration.providerIdentifier} integration ${integration.id} failed, will retry: ` +
@@ -346,7 +365,12 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
       // token itself (YouTube), a failed channel lookup must not throw the new
       // token away: the old one is already replaced at the provider. Store it
       // under the channel's own id and name; the lookup runs again next time.
-      if (socialProvider.reConnectKeepsRefreshedToken) {
+      // "Channel not found" means the account lost the channel: that stays a
+      // failure, so the channel gets flagged instead of failing at upload.
+      if (
+        socialProvider.reConnectKeepsRefreshedToken &&
+        !/Channel not found/i.test(String(err?.message || ''))
+      ) {
         return {
           ...refresh,
           id: integration.internalId,
@@ -354,6 +378,22 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
           picture: integration.picture || '',
           username: integration.profile || '',
         };
+      }
+      // In the cycle a lost channel would otherwise be retried every 30
+      // minutes without telling anyone: flag it and tell the owner once.
+      if (options.cycle && /Channel not found/i.test(String(err?.message || ''))) {
+        const flagged = await this._integrationService.refreshNeeded(
+          integration.organizationId,
+          integration.id
+        );
+        if (flagged) {
+          await this._integrationService.informAboutRefreshError(
+            integration.organizationId,
+            integration,
+            String(err.message).slice(0, 300)
+          );
+        }
+        return false;
       }
       throw err;
     }

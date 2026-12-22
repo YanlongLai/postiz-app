@@ -19,13 +19,12 @@ jest.mock('nestjs-temporal-core', () => ({ TemporalService: class {} }), {
 // The re-read waits 1 s and 2 s in production; a tenth of that here.
 jest.mock('@gitroom/helpers/utils/timer', () => ({
   timer: jest.fn(
-    (ms: number) => new Promise((resolve) => setTimeout(resolve, ms / 10))
+    (ms: number) => new Promise((resolve) => setTimeout(resolve, ms >= 10_000 ? 0 : ms / 10))
   ),
 }));
 
 import { Integration } from '@prisma/client';
 import {
-  BARE_OAUTH_FINAL_ATTEMPT,
   isDefinitiveRefreshError,
   RefreshIntegrationService,
 } from './refresh.integration.service';
@@ -344,34 +343,53 @@ describe('RefreshIntegrationService', () => {
   });
 
   describe('DappGo 12-22: the four known gaps of the token fixes', () => {
-    it('a bare OAuthException is retried by the cycle, and final only from the fifth attempt', async () => {
-      const bare = Object.assign(new Error('Request failed'), {
-        response: { data: { error: { type: 'OAuthException', message: 'An unexpected error has occurred' } } },
-        details: [{ json: '{"error":{"type":"OAuthException","code":2}}' }],
+    const bare = (code: number, extra = '') =>
+      Object.assign(new Error('Request failed'), {
+        details: [{ json: `{"error":{"type":"OAuthException","code":${code}${extra}}}` }],
       });
-      expect(isDefinitiveRefreshError(bare)).toBe(false);
-      expect(isDefinitiveRefreshError(bare, BARE_OAUTH_FINAL_ATTEMPT - 1)).toBe(false);
-      expect(isDefinitiveRefreshError(bare, BARE_OAUTH_FINAL_ATTEMPT)).toBe(true);
-      // code 190 stays final at once
-      expect(
-        isDefinitiveRefreshError({ details: [{ json: '{"error":{"type":"OAuthException","code":190}}' }] })
-      ).toBe(true);
 
-      provider.refreshToken.mockRejectedValue(bare);
-      await expect(
-        service.refresh(integration, '', { cycle: true, attempt: 2 })
-      ).rejects.toThrow('will retry');
-      expect(database.refreshNeeded).not.toHaveBeenCalled();
+    it('a bare OAuthException is called again twice in the same attempt; a third in a row flags', async () => {
+      expect(isDefinitiveRefreshError(bare(100))).toBe(false);
+      expect(isDefinitiveRefreshError(bare(190))).toBe(true);
 
-      expect(
-        await service.refresh(integration, '', { cycle: true, attempt: BARE_OAUTH_FINAL_ATTEMPT })
-      ).toBe(false);
+      provider.refreshToken.mockRejectedValue(bare(100));
+      expect(await service.refresh(integration, '', { cycle: true })).toBe(false);
+      expect(provider.refreshToken).toHaveBeenCalledTimes(3);
+      expect((timer as jest.Mock).mock.calls.slice(0, 2)).toEqual([[10_000], [30_000]]);
       expect(database.refreshNeeded).toHaveBeenCalledTimes(1);
+      expect(database.informAboutRefreshError).toHaveBeenCalledTimes(1);
+    });
+
+    it('a bare OAuthException that clears on the next call stores the new token', async () => {
+      provider.refreshToken
+        .mockRejectedValueOnce(bare(100))
+        .mockResolvedValueOnce({ accessToken: 'new-token', refreshToken: 'r', expiresIn: 3599 });
+      expect(await service.refresh(integration, '', { cycle: true })).toMatchObject({ accessToken: 'new-token' });
+      expect(provider.refreshToken).toHaveBeenCalledTimes(2);
+      expect(database.refreshNeeded).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a rate limit (code 4)', bare(4)],
+      ['a rate limit (code 613)', bare(613)],
+      ['a transient error', bare(100, ',"is_transient":true')],
+      ['a timeout', new Error('ETIMEDOUT')],
+    ])('%s is left to Temporal: thrown at once, never flags', async (_n, err) => {
+      provider.refreshToken.mockRejectedValue(err);
+      await expect(service.refresh(integration, '', { cycle: true })).rejects.toThrow('will retry');
+      expect(provider.refreshToken).toHaveBeenCalledTimes(1);
+      expect(database.refreshNeeded).not.toHaveBeenCalled();
+    });
+
+    it('outside the cycle a bare OAuthException is called once, as before', async () => {
+      provider.refreshToken.mockRejectedValue(bare(100));
+      expect(await service.refresh(integration, 'token expired')).toBe(false);
+      expect(provider.refreshToken).toHaveBeenCalledTimes(1);
     });
 
     it('keeps the new YouTube token when the channel lookup after the refresh fails', async () => {
       const reConnect = jest.fn(async () => {
-        throw new Error('Channel not found');
+        throw new Error('Request failed with status code 503');
       });
       Object.assign(provider, { reConnect, reConnectKeepsRefreshedToken: true });
       provider.refreshToken.mockResolvedValue({
@@ -391,6 +409,22 @@ describe('RefreshIntegrationService', () => {
       expect(stored).toContain('new-token');
       expect(stored).toContain('channel');
       expect(database.refreshNeeded).not.toHaveBeenCalled();
+    });
+
+    it('YouTube "Channel not found" (the account lost the channel): the cycle flags it once, publish still fails', async () => {
+      Object.assign(provider, {
+        reConnectKeepsRefreshedToken: true,
+        reConnect: jest.fn(async () => {
+          throw new Error('Channel not found: the chosen Google account owns no YouTube channel, not channel.');
+        }),
+      });
+      provider.refreshToken.mockResolvedValue({ accessToken: 'new-token', refreshToken: 'r', expiresIn: 3599 });
+      const brand = { ...integration, rootInternalId: 'google-account' } as Integration;
+      expect(await service.refresh(brand, '', { cycle: true })).toBe(false);
+      expect(database.refreshNeeded).toHaveBeenCalledTimes(1);
+      expect(database.informAboutRefreshError).toHaveBeenCalledTimes(1);
+      await expect(service.refresh(brand, 'token expired')).rejects.toThrow('Channel not found');
+      expect(database.createOrUpdateIntegration).not.toHaveBeenCalled();
     });
 
     it('a provider without that flag still fails the refresh when the lookup fails', async () => {

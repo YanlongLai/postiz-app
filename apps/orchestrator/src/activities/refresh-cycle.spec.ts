@@ -38,7 +38,7 @@ describe('refresh cycle activities', () => {
     getIntegrationById.mockResolvedValue(channel());
     refresh.mockResolvedValue({ accessToken: 'secret-b' });
     expect(await activity.refreshTokenForCycle('i', 'o')).toBe(true);
-    expect(refresh).toHaveBeenCalledWith(expect.objectContaining({ id: 'i' }), '', { cycle: true, attempt: 1 });
+    expect(refresh).toHaveBeenCalledWith(expect.objectContaining({ id: 'i' }), '', { cycle: true });
     refresh.mockRejectedValue(new Error('will retry'));
     await expect(activity.refreshTokenForCycle('i', 'o')).rejects.toThrow('will retry');
   });
