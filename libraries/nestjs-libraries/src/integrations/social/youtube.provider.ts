@@ -76,6 +76,8 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   // publish, so analytics (which never refreshes) saw it expired most of the
   // time. The cycle keeps it fresh.
   refreshCron = true;
+  // DappGo patch: reConnect's access_token is the token it was given.
+  reConnectKeepsRefreshedToken = true;
 
   scopes = [
     'https://www.googleapis.com/auth/userinfo.profile',

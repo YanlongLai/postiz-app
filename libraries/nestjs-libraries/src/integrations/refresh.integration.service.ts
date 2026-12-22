@@ -15,25 +15,35 @@ import { timer } from '@gitroom/helpers/utils/timer';
 // Answers that mean the channel's token can no longer be refreshed: only these
 // flag a channel from the refresh cycle. A provider's own RefreshToken or
 // Disconnect failure (Threads: "Error validating access token"), Google's
-// invalid_grant / unauthorized_client, Meta's OAuthException code 190.
+// invalid_grant / unauthorized_client / deleted_client, a missing refresh
+// token, Meta's OAuthException code 190.
 // invalid_client is NOT here: it means the server's own OAuth app credentials
 // are wrong, which must not flag every user's channel.
 const DEFINITIVE_REFRESH_ERROR =
-  /invalid_grant|unauthorized_client|token (?:has been )?(?:expired or )?revoked|refresh token (?:is )?(?:invalid|expired)|Error validating access token|has not authorized application|OAuthException|"code"\s*:\s*190\b/i;
-export const isDefinitiveRefreshError = (err: any) =>
-  err?.type === 'refresh_token' ||
-  err?.type === 'disconnect' ||
-  DEFINITIVE_REFRESH_ERROR.test(
-    [
-      err?.message,
-      err?.response?.data?.error,
-      err?.response?.data?.error_description,
-      typeof err?.response?.data === 'string' ? err.response.data : '',
-      ...(Array.isArray(err?.details) ? err.details.map((d: any) => d?.json || '') : []),
-    ]
-      .filter((part) => typeof part === 'string' && part)
-      .join(' ')
+  /invalid_grant|unauthorized_client|deleted_client|No refresh token is set|token (?:has been )?(?:expired or )?revoked|refresh token (?:is )?(?:invalid|expired)|Error validating access token|has not authorized application|"code"\s*:\s*190\b/i;
+// DappGo patch: a bare OAuthException (no code 190) is also what Meta answers
+// during a passing outage. The cycle retries it, and counts it as final only
+// from this attempt on (retries after 10, 20, 40, 80 s: about 2.5 minutes).
+const BARE_OAUTH_EXCEPTION = /OAuthException/i;
+export const BARE_OAUTH_FINAL_ATTEMPT = 5;
+const refreshErrorText = (err: any) =>
+  [
+    err?.message,
+    err?.response?.data?.error,
+    err?.response?.data?.error_description,
+    typeof err?.response?.data === 'string' ? err.response.data : '',
+    ...(Array.isArray(err?.details) ? err.details.map((d: any) => d?.json || '') : []),
+  ]
+    .filter((part) => typeof part === 'string' && part)
+    .join(' ');
+export const isDefinitiveRefreshError = (err: any, attempt = 1) => {
+  if (err?.type === 'refresh_token' || err?.type === 'disconnect') return true;
+  const text = refreshErrorText(err);
+  return (
+    DEFINITIVE_REFRESH_ERROR.test(text) ||
+    (attempt >= BARE_OAUTH_FINAL_ATTEMPT && BARE_OAUTH_EXCEPTION.test(text))
   );
+};
 
 @Injectable()
 export class RefreshIntegrationService implements OnApplicationBootstrap {
@@ -76,7 +86,7 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
   async refresh(
     integration: Integration,
     cause = '',
-    options: { cycle?: boolean } = {}
+    options: { cycle?: boolean; attempt?: number } = {}
   ): Promise<false | AuthTokenDetails> {
     const socialProvider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
@@ -207,17 +217,30 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
     integration: Integration,
     socialProvider: SocialProvider,
     cause = '',
-    options: { cycle?: boolean } = {}
+    options: { cycle?: boolean; attempt?: number } = {}
   ): Promise<AuthTokenDetails | false> {
     let refreshError: any = undefined;
-    const refresh: false | AuthTokenDetails = await socialProvider
-      .refreshToken(integration.refreshToken)
-      .catch((err) => {
-        refreshError = err;
-        return false as const;
-      });
+    // DappGo patch: without a refresh token the provider can only fail, and
+    // the cycle would retry that every 30 minutes without telling anyone.
+    // Count it as final: the channel is flagged and its owner told once.
+    const refresh: false | AuthTokenDetails = !integration.refreshToken
+      ? ((refreshError = {
+          type: 'refresh_token',
+          message: 'No refresh token is stored for this channel',
+        }),
+        false)
+      : await socialProvider
+          .refreshToken(integration.refreshToken)
+          .catch((err) => {
+            refreshError = err;
+            return false as const;
+          });
 
-    if (options.cycle && refreshError && !isDefinitiveRefreshError(refreshError)) {
+    if (
+      options.cycle &&
+      refreshError &&
+      !isDefinitiveRefreshError(refreshError, options.attempt)
+    ) {
       throw new Error(
         `Refresh of ${integration.providerIdentifier} integration ${integration.id} failed, will retry: ` +
           String(refreshError?.message || refreshError?.name || 'error').slice(0, 200)
@@ -319,6 +342,19 @@ export class RefreshIntegrationService implements OnApplicationBootstrap {
         `Could not reconnect ${integration.providerIdentifier} integration ${integration.id} after a successful token refresh`,
         err?.response?.data || err?.message || err
       );
+      // DappGo patch: for a provider whose channel token is the refreshed
+      // token itself (YouTube), a failed channel lookup must not throw the new
+      // token away: the old one is already replaced at the provider. Store it
+      // under the channel's own id and name; the lookup runs again next time.
+      if (socialProvider.reConnectKeepsRefreshedToken) {
+        return {
+          ...refresh,
+          id: integration.internalId,
+          name: integration.name,
+          picture: integration.picture || '',
+          username: integration.profile || '',
+        };
+      }
       throw err;
     }
 

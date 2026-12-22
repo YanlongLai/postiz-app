@@ -24,7 +24,11 @@ jest.mock('@gitroom/helpers/utils/timer', () => ({
 }));
 
 import { Integration } from '@prisma/client';
-import { RefreshIntegrationService } from './refresh.integration.service';
+import {
+  BARE_OAUTH_FINAL_ATTEMPT,
+  isDefinitiveRefreshError,
+  RefreshIntegrationService,
+} from './refresh.integration.service';
 import { timer } from '@gitroom/helpers/utils/timer';
 
 describe('RefreshIntegrationService', () => {
@@ -337,5 +341,94 @@ describe('RefreshIntegrationService', () => {
     expect(database.liveIntegrationsOf).toHaveBeenCalledWith(['youtube', 'threads']);
     expect(start.mock.calls.map((c: any[]) => c[1].workflowId)).toEqual(['refresh_yt-1', 'refresh_yt-2']);
     log.mockRestore();
+  });
+
+  describe('DappGo 12-22: the four known gaps of the token fixes', () => {
+    it('a bare OAuthException is retried by the cycle, and final only from the fifth attempt', async () => {
+      const bare = Object.assign(new Error('Request failed'), {
+        response: { data: { error: { type: 'OAuthException', message: 'An unexpected error has occurred' } } },
+        details: [{ json: '{"error":{"type":"OAuthException","code":2}}' }],
+      });
+      expect(isDefinitiveRefreshError(bare)).toBe(false);
+      expect(isDefinitiveRefreshError(bare, BARE_OAUTH_FINAL_ATTEMPT - 1)).toBe(false);
+      expect(isDefinitiveRefreshError(bare, BARE_OAUTH_FINAL_ATTEMPT)).toBe(true);
+      // code 190 stays final at once
+      expect(
+        isDefinitiveRefreshError({ details: [{ json: '{"error":{"type":"OAuthException","code":190}}' }] })
+      ).toBe(true);
+
+      provider.refreshToken.mockRejectedValue(bare);
+      await expect(
+        service.refresh(integration, '', { cycle: true, attempt: 2 })
+      ).rejects.toThrow('will retry');
+      expect(database.refreshNeeded).not.toHaveBeenCalled();
+
+      expect(
+        await service.refresh(integration, '', { cycle: true, attempt: BARE_OAUTH_FINAL_ATTEMPT })
+      ).toBe(false);
+      expect(database.refreshNeeded).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the new YouTube token when the channel lookup after the refresh fails', async () => {
+      const reConnect = jest.fn(async () => {
+        throw new Error('Channel not found');
+      });
+      Object.assign(provider, { reConnect, reConnectKeepsRefreshedToken: true });
+      provider.refreshToken.mockResolvedValue({
+        accessToken: 'new-token',
+        refreshToken: 'old-refresh',
+        expiresIn: 3599,
+        id: 'google-account',
+        name: 'Google account',
+      });
+      const brand = { ...integration, rootInternalId: 'google-account' } as Integration;
+
+      const result = await service.refresh(brand, '', { cycle: true });
+
+      expect(reConnect).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ accessToken: 'new-token', id: 'channel', name: 'Channel' });
+      const stored = database.createOrUpdateIntegration.mock.calls[0];
+      expect(stored).toContain('new-token');
+      expect(stored).toContain('channel');
+      expect(database.refreshNeeded).not.toHaveBeenCalled();
+    });
+
+    it('a provider without that flag still fails the refresh when the lookup fails', async () => {
+      Object.assign(provider, {
+        reConnect: jest.fn(async () => {
+          throw new Error('Page not found');
+        }),
+      });
+      provider.refreshToken.mockResolvedValue({ accessToken: 'user-token', refreshToken: 'r', expiresIn: 3599 });
+      const page = { ...integration, rootInternalId: 'user' } as Integration;
+      await expect(service.refresh(page, '', { cycle: true })).rejects.toThrow('Page not found');
+      expect(database.createOrUpdateIntegration).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['an empty refresh token', { ...integration, refreshToken: '' } as Integration, undefined],
+      [
+        'deleted_client',
+        integration,
+        Object.assign(new Error('deleted_client'), {
+          response: { data: { error: 'deleted_client', error_description: 'The OAuth client was deleted.' } },
+        }),
+      ],
+      ['no refresh token set', integration, new Error('No refresh token is set.')],
+    ])('the cycle flags a dead channel (%s) and tells its owner once, instead of retrying', async (_n, row, err) => {
+      if (err) provider.refreshToken.mockRejectedValue(err);
+
+      expect(await service.refresh(row, '', { cycle: true })).toBe(false);
+
+      if (!err) expect(provider.refreshToken).not.toHaveBeenCalled();
+      expect(database.refreshNeeded).toHaveBeenCalledTimes(1);
+      expect(database.informAboutRefreshError).toHaveBeenCalledTimes(1);
+    });
+
+    it('invalid_client (the server app credentials) still never flags a channel', () => {
+      expect(
+        isDefinitiveRefreshError({ response: { data: { error: 'invalid_client' } }, message: 'invalid_client' })
+      ).toBe(false);
+    });
   });
 });

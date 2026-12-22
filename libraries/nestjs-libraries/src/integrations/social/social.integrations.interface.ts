@@ -21,6 +21,9 @@ export interface IAuthenticator {
     requiredId: string,
     accessToken: string
   ): Promise<Omit<AuthTokenDetails, 'refreshToken' | 'expiresIn'>>;
+  // DappGo patch: reConnect returns the refreshed token unchanged (YouTube),
+  // so a refresh may store it even when the channel lookup fails.
+  reConnectKeepsRefreshedToken?: boolean;
   generateAuthUrl(
     clientInformation?: ClientInformation
   ): Promise<GenerateAuthUrlResponse>;

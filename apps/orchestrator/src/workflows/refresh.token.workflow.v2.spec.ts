@@ -9,6 +9,7 @@ const mockActivities = {
   refreshTokenForCycle: jest.fn(),
 };
 let mockSuggested = false;
+let mockPatched = true;
 let mockOptions: any;
 const mockSleep = jest.fn(async (_ms: number) => {});
 const mockContinueAsNew = jest.fn(async (args: unknown) => ({ continuedAsNew: args }));
@@ -18,6 +19,7 @@ jest.mock('@temporalio/workflow', () => ({
     return mockActivities;
   },
   sleep: (ms: number) => mockSleep(ms),
+  patched: () => mockPatched,
   workflowInfo: () => ({ continueAsNewSuggested: mockSuggested }),
   continueAsNew: (args: unknown) => mockContinueAsNew(args),
 }));
@@ -29,6 +31,7 @@ const args = { organizationId: 'o', integrationId: 'i' };
 describe('refreshTokenWorkflowV2', () => {
   beforeEach(() => {
     mockSuggested = false;
+    mockPatched = true;
     mockSleep.mockClear();
     mockContinueAsNew.mockClear();
     for (const fn of Object.values(mockActivities)) fn.mockReset();
@@ -79,5 +82,22 @@ describe('refreshTokenWorkflowV2', () => {
     expect(index).toContain("'./refresh.token.workflow.v2';");
     const first = readFileSync(join(__dirname, 'refresh.token.workflow.ts'), 'utf8');
     expect(first).not.toMatch(/patched|refreshTokenForCycle|continueAsNew/);
+  });
+
+  it('waits at least a minute between refreshes, except in a cycle started before the patch', async () => {
+    for (const [patchedNow, expected] of [[true, 60_000], [false, 5_000]] as const) {
+      mockPatched = patchedNow;
+      mockSleep.mockClear();
+      mockActivities.refreshCycleState
+        .mockReset()
+        .mockResolvedValueOnce({ live: true, expiresAt: Date.now() + 5_000 })
+        .mockResolvedValueOnce(state(0, false));
+      mockActivities.refreshTokenForCycle.mockReset();
+      await expect(refreshTokenWorkflowV2(args)).resolves.toBe(false);
+      expect(mockSleep).toHaveBeenCalledTimes(1);
+      const slept = mockSleep.mock.calls[0][0];
+      expect(slept).toBeGreaterThanOrEqual(expected - 200);
+      expect(slept).toBeLessThanOrEqual(expected);
+    }
   });
 });

@@ -1,8 +1,18 @@
 import { Injectable } from '@nestjs/common';
 import { Activity, ActivityMethod } from 'nestjs-temporal-core';
+import { Context } from '@temporalio/activity';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { Integration } from '@prisma/client';
 import { RefreshIntegrationService } from '@gitroom/nestjs-libraries/integrations/refresh.integration.service';
+
+// The Temporal attempt of the running activity (1 outside an activity).
+const currentAttempt = () => {
+  try {
+    return Context.current().info.attempt;
+  } catch {
+    return 1;
+  }
+};
 
 @Injectable()
 @Activity()
@@ -54,7 +64,7 @@ export class IntegrationsActivity {
     return !!(await this._refreshIntegrationService.refresh(
       await this._integrationService.getIntegrationById(orgId, id),
       '',
-      { cycle: true }
+      { cycle: true, attempt: currentAttempt() }
     ));
   }
 
