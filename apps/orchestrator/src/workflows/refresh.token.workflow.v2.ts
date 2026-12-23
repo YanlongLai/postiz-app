@@ -1,6 +1,5 @@
 import {
   continueAsNew,
-  patched,
   proxyActivities,
   sleep,
   workflowInfo,
@@ -39,8 +38,9 @@ const { refreshCycleState, refreshTokenForCycle } =
 //   when Temporal suggests it) to keep its history bounded.
 const CYCLE_PASSES_PER_RUN = 24;
 // DappGo patch: a provider that returns a lifetime of seconds must not be
-// called every few seconds. Behind patched(): cycles already running replay
-// their old timers unchanged.
+// called every few seconds. No patch marker: Temporal does not compare a
+// timer's length on replay, and a marker would stop 08b165ea (the rollback
+// target) from replaying a cycle that ran on this code.
 const MIN_SLEEP_MS = 60_000;
 
 export async function refreshTokenWorkflowV2({
@@ -67,7 +67,7 @@ export async function refreshTokenWorkflowV2({
       continue;
     }
 
-    await sleep(patched('refresh-min-sleep') ? Math.max(left, MIN_SLEEP_MS) : left);
+    await sleep(Math.max(left, MIN_SLEEP_MS));
 
     // false: while we were sleeping the channel was deleted or flagged, or its
     // refresh token is dead. The next pass reads the state and ends the cycle.
