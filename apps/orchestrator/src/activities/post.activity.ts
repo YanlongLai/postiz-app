@@ -14,6 +14,7 @@ import {
 } from '@gitroom/nestjs-libraries/database/prisma/notifications/notification.service';
 import { Integration, Post, State } from '@prisma/client';
 import {
+  FINALIZE_GRACE_MINUTES,
   LATE_POST_MARK,
   latePostReason,
 } from '@gitroom/orchestrator/activities/late.post';
@@ -76,6 +77,14 @@ export const INSTAGRAM_TRANSIENT_MEDIA_ERRORS = [
 export const INSTAGRAM_MEDIA_RETRY_DELAYS_MS = [3 * 60 * 1000, 3 * 60 * 1000];
 export const INSTAGRAM_MEDIA_RETRY_BUDGET_MS = 6.5 * 60 * 1000;
 const INSTAGRAM_PROVIDERS = ['instagram', 'instagram-standalone'];
+// Providers whose finalize step is what makes the post visible, in one go.
+// Others finalize content that is already live (a thumbnail, a label, the next
+// story frame or subreddit), where "not sent" would be wrong.
+const FINALIZE_PUBLISHES = [
+  ...INSTAGRAM_PROVIDERS,
+  'linkedin-page',
+  'threads',
+];
 
 export function isInstagramTransientMediaError(
   providerIdentifier: string,
@@ -375,7 +384,12 @@ export class PostActivity {
             mappedPosts,
             integration
           );
-        if (integration.providerIdentifier !== 'threads') return publish();
+        const assertOnTime = () =>
+          this.assertCommentNotLate(integration, posts[0]);
+        if (integration.providerIdentifier !== 'threads') {
+          await assertOnTime();
+          return publish();
+        }
         const confirmed = await this.confirmedPublication(integration, posts);
         if (confirmed) return confirmed;
         return this.publishWithReconciliation(
@@ -385,10 +399,69 @@ export class PostActivity {
             ...post,
             replyToId: lastPostId || postId,
           })),
-          publish
+          publish,
+          assertOnTime
         );
       })
     );
+  }
+
+  private throwIfLate(
+    integration: Integration,
+    post: Parameters<typeof latePostReason>[0],
+    graceMinutes = 0
+  ) {
+    const late = latePostReason(post, Date.now(), graceMinutes);
+    if (late) {
+      throw new BadBody(
+        integration.providerIdentifier,
+        JSON.stringify({}),
+        Buffer.from('{}'),
+        late
+      );
+    }
+  }
+
+  // A comment is planned `delay` minutes after the post or comment before it
+  // went out. Measured from that, not from the planned date of the post, so a
+  // comment under a post that was late but sent is not stopped.
+  private async assertCommentNotLate(integration: Integration, comment?: Post) {
+    if (!comment) return;
+    const row = await this._postService.getPostById(
+      comment.id,
+      integration.organizationId
+    );
+    if (!row?.parentPostId) return;
+    const parent = await this._postService.getPostById(
+      row.parentPostId,
+      integration.organizationId
+    );
+    if (!parent?.publishedAt) return;
+    const delay = Math.max(0, Number(comment.delay) || 0);
+    this.throwIfLate(integration, {
+      publishDate: new Date(
+        new Date(parent.publishedAt).getTime() + delay * 60_000
+      ),
+      image: row.image,
+    });
+  }
+
+  // After an outage a workflow can reach the finalize step long after the
+  // planned time. Repeat posts are left alone: the planned time of a later
+  // occurrence is not stored.
+  private assertFinalizeNotLate(
+    integration: Integration,
+    pendingData: any,
+    row: Pick<Post, 'publishDate' | 'intervalInDays' | 'image'>
+  ) {
+    if (
+      !FINALIZE_PUBLISHES.includes(integration.providerIdentifier) ||
+      pendingData?.postType === 'stories' ||
+      row.intervalInDays
+    ) {
+      return;
+    }
+    this.throwIfLate(integration, row, FINALIZE_GRACE_MINUTES);
   }
 
   @ActivityMethod()
@@ -749,17 +822,7 @@ export class PostActivity {
                 ),
           // after the look-up of an earlier uncertain attempt: a post the
           // platform already has is recorded, not reported as "not sent"
-          () => {
-            const late = latePostReason(posts[0]);
-            if (late) {
-              throw new BadBody(
-                integration.providerIdentifier,
-                JSON.stringify({}),
-                Buffer.from('{}'),
-                late
-              );
-            }
-          }
+          () => this.throwIfLate(integration, posts[0])
         )
     );
 
@@ -954,14 +1017,14 @@ export class PostActivity {
     posts: PublicationPost[],
     mappedPosts: (PostDetails & { replyToId?: string })[],
     publish: () => Promise<PostResponse[]>,
-    beforeCreate?: () => void
+    beforeCreate?: () => void | Promise<void>
   ): Promise<PostResponse[]> {
     const recovered = await this.reconcilePublications(
       integration,
       mappedPosts
     );
     if (recovered) return recovered;
-    beforeCreate?.();
+    await beforeCreate?.();
     const result = await this.publishAttempt(integration, posts, publish);
     const provider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
@@ -1062,6 +1125,7 @@ export class PostActivity {
       integration.providerIdentifier === 'linkedin-page'
         ? { ...pendingData, attempting: false, confirmed: false }
         : pendingData;
+    if (mutation) this.assertFinalizeNotLate(integration, data, row);
     const result = mutation
       ? await this.publishAttempt(integration, [original], () => run(data))
       : await run(data);
