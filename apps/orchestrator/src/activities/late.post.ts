@@ -44,18 +44,14 @@ export function latePostReason(
   post: {
     publishDate?: Date | string | null;
     intervalInDays?: number | null;
-    state?: string | null;
     image?: string | null;
   },
   now = Date.now(),
   graceMinutes = 0
 ): string | undefined {
-  // A repeat post keeps its first publishDate for every later occurrence. Only
-  // its first, still queued, one has a known planned time (moved forward to the
-  // next occurrence by the activity when the date is old).
-  if (!post?.publishDate || (post.intervalInDays && post.state !== 'QUEUE')) {
-    return undefined;
-  }
+  // A repeat post keeps its first publishDate for every later occurrence, and a
+  // failure ends the workflow before the next one is scheduled: never limited.
+  if (!post?.publishDate || post.intervalInDays) return undefined;
   const planned = new Date(post.publishDate).getTime();
   if (!Number.isFinite(planned)) return undefined;
   const limit = limitMinutes(hasVideo(post.image) ? 'video' : 'post');

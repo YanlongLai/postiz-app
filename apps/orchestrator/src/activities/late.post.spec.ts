@@ -127,9 +127,9 @@ describe('a late post at the publish step', () => {
 describe('a repeat post', () => {
   const weekly = { publishDate: ago(61), intervalInDays: 7 };
 
-  it('is limited on its first, queued occurrence only', () => {
-    expect(latePostReason({ ...weekly, state: 'QUEUE' }, NOW)).toContain(LATE_POST_MARK);
-    expect(latePostReason({ ...weekly, state: 'PUBLISHED' }, NOW)).toBeUndefined();
+  it('is never limited, so the series goes on', () => {
+    expect(latePostReason(weekly, NOW)).toBeUndefined();
+    expect(latePostReason({ ...weekly, state: 'QUEUE' } as any, NOW)).toBeUndefined();
   });
 });
 
@@ -219,7 +219,12 @@ describe('a late post at the finalize step', () => {
 });
 
 describe('a late comment', () => {
-  const comment = (parentMinutesAgo: number, delay = 0, identifier = 'fake') => {
+  const comment = (
+    parentMinutesAgo: number,
+    delay = 0,
+    identifier = 'fake',
+    intervalInDays?: number
+  ) => {
     const provider = {
       editor: 'normal',
       comment: jest.fn(async () => [{ id: 'c', postId: '2', releaseURL: 'u' }]),
@@ -227,7 +232,7 @@ describe('a late comment', () => {
     const { activity, integration } = service(
       provider,
       {
-        c: { parentPostId: 'p', image: '[]' },
+        c: { parentPostId: 'p', image: '[]', intervalInDays },
         p: { publishedAt: new Date(Date.now() - parentMinutesAgo * 60_000) },
       },
       identifier
@@ -245,6 +250,10 @@ describe('a late comment', () => {
     await expect(comment(1).run()).resolves.toHaveLength(1);
     // planned a day after the post: not late
     await expect(comment(1450, 1440).run()).resolves.toHaveLength(1);
+  });
+
+  it('is sent late under a repeat post', async () => {
+    await expect(comment(9999, 0, 'fake', 7).run()).resolves.toHaveLength(1);
   });
 
   it('is not sent long after its planned time', async () => {

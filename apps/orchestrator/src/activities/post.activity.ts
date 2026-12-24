@@ -442,7 +442,8 @@ export class PostActivity {
       comment.id,
       integration.organizationId
     );
-    if (!row?.parentPostId) return;
+    // a failed comment would also end a repeat series
+    if (!row?.parentPostId || row.intervalInDays) return;
     const parent = await this._postService.getPostById(
       row.parentPostId,
       integration.organizationId
