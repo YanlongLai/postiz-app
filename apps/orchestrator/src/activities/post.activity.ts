@@ -630,16 +630,6 @@ export class PostActivity {
     const confirmed = await this.confirmedPublication(integration, posts);
     if (confirmed) return confirmed;
 
-    const late = latePostReason(posts[0]);
-    if (late) {
-      throw new BadBody(
-        integration.providerIdentifier,
-        JSON.stringify({}),
-        Buffer.from('{}'),
-        late
-      );
-    }
-
     // The channel still holds the account id of the login step: no page was
     // selected, so the platform would reject the post. Thrown as BadBody so
     // every workflow version - frozen once on main - fails the post with this
@@ -756,7 +746,20 @@ export class PostActivity {
                   integration.token,
                   mappedPosts,
                   integration
-                )
+                ),
+          // after the look-up of an earlier uncertain attempt: a post the
+          // platform already has is recorded, not reported as "not sent"
+          () => {
+            const late = latePostReason(posts[0]);
+            if (late) {
+              throw new BadBody(
+                integration.providerIdentifier,
+                JSON.stringify({}),
+                Buffer.from('{}'),
+                late
+              );
+            }
+          }
         )
     );
 
@@ -950,13 +953,15 @@ export class PostActivity {
     integration: Integration,
     posts: PublicationPost[],
     mappedPosts: (PostDetails & { replyToId?: string })[],
-    publish: () => Promise<PostResponse[]>
+    publish: () => Promise<PostResponse[]>,
+    beforeCreate?: () => void
   ): Promise<PostResponse[]> {
     const recovered = await this.reconcilePublications(
       integration,
       mappedPosts
     );
     if (recovered) return recovered;
+    beforeCreate?.();
     const result = await this.publishAttempt(integration, posts, publish);
     const provider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier

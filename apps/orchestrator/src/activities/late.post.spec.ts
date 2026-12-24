@@ -69,27 +69,57 @@ describe('latePostReason', () => {
 });
 
 describe('a late post at the publish step', () => {
-  const activity = (releaseId: string | null) => {
-    const manager = { getSocialIntegration: jest.fn(() => ({})) };
-    const posts = { getPostById: jest.fn(async () => ({ releaseId, releaseURL: releaseId ? 'u' : null })) };
-    const integrations = { decryptTokens: jest.fn() };
+  const activity = (options: { releaseId?: string; marker?: string; found?: boolean }) => {
+    const row = {
+      releaseId: options.releaseId ?? null,
+      releaseURL: options.releaseId ? 'u' : null,
+      settings: JSON.stringify(options.marker ? { publishAttemptUncertainAt: options.marker } : {}),
+    };
+    const provider = {
+      editor: 'normal',
+      post: jest.fn(),
+      findRecentPublication: jest.fn(async () =>
+        options.found ? { id: 'p', postId: '9', releaseURL: 'live', status: 'posted' } : undefined
+      ),
+    };
+    const posts = {
+      getPostById: jest.fn(async () => ({ ...row })),
+      updateTags: jest.fn(async (_org: string, list: unknown[]) => list),
+      updateMedia: jest.fn(async () => []),
+      updatePost: jest.fn(),
+      setPublishAttemptUncertain: jest.fn(),
+    };
+    const manager = { getSocialIntegration: jest.fn(() => provider) };
+    const integrations = { decryptTokens: jest.fn(async (i: unknown) => i) };
     return {
-      integrations,
+      provider,
       run: () =>
         new PostActivity(posts as any, {} as any, manager as any, integrations as any, {} as any, {} as any, {} as any, {} as any).postSocialPending(
-          { organizationId: 'org', providerIdentifier: 'threads' } as any,
-          [{ id: 'p', publishDate: new Date(Date.now() - 2 * 3_600_000), image: '[]' } as any]
+          { organizationId: 'org', providerIdentifier: 'fake' } as any,
+          [{ id: 'p', content: 'hello', settings: '{}', publishDate: new Date(Date.now() - 2 * 3_600_000), image: '[]' } as any]
         ),
     };
   };
+  const notSent = { type: 'bad_body', message: expect.stringContaining('Not sent: later than the limit') };
 
-  it('fails as bad_body before any token or platform call', async () => {
-    const { run, integrations } = activity(null);
-    await expect(run()).rejects.toMatchObject({ type: 'bad_body', message: expect.stringContaining('Not sent: later than the limit') });
-    expect(integrations.decryptTokens).not.toHaveBeenCalled();
+  it('fails as bad_body without a platform create', async () => {
+    const { run, provider } = activity({});
+    await expect(run()).rejects.toMatchObject(notSent);
+    expect(provider.post).not.toHaveBeenCalled();
+  });
+
+  it('records a post that an earlier uncertain attempt already created', async () => {
+    const { run } = activity({ marker: new Date().toISOString(), found: true });
+    await expect(run()).resolves.toMatchObject([{ releaseURL: 'live' }]);
+  });
+
+  it('fails as not sent when the uncertain attempt created nothing', async () => {
+    const { run, provider } = activity({ marker: new Date().toISOString() });
+    await expect(run()).rejects.toMatchObject(notSent);
+    expect(provider.post).not.toHaveBeenCalled();
   });
 
   it('leaves a post that is already on the platform alone', async () => {
-    await expect(activity('123').run()).resolves.toMatchObject([{ id: 'p', releaseURL: 'u' }]);
+    await expect(activity({ releaseId: '123' }).run()).resolves.toMatchObject([{ id: 'p', releaseURL: 'u' }]);
   });
 });

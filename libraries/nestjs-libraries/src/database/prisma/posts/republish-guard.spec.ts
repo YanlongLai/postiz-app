@@ -332,11 +332,11 @@ describe('PUT /public/v1/posts/:id/status: queueing a published post', () => {
     await expect(
       service.changePostStatus('org', published.id, 'schedule', true)
     ).resolves.toEqual({ id: published.id, state: 'QUEUE' });
-    // the write that clears releaseId/releaseURL, publish date unchanged
+    // the write that clears releaseId/releaseURL, publish date moved to now
     expect(repo.changeDate).toHaveBeenCalledWith(
       'org',
       published.id,
-      '2026-12-01T10:00:00',
+      expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/),
       false,
       'schedule'
     );

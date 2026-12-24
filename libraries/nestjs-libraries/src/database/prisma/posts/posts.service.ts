@@ -1743,11 +1743,12 @@ export class PostsService {
     if (status === 'schedule' && published) {
       // An explicit republish has to drop the stored platform id, otherwise
       // the publish activity answers with the old publication and sends
-      // nothing. Same write as the calendar reschedule, date unchanged.
+      // nothing. Same write as the calendar reschedule. The date moves to now:
+      // with the old one the post would count as late and not be sent.
       await this._postRepository.changeDate(
         orgId,
         id,
-        dayjs.utc(getPostById.publishDate).format('YYYY-MM-DDTHH:mm:ss'),
+        dayjs.utc().format('YYYY-MM-DDTHH:mm:ss'),
         false,
         'schedule'
       );
