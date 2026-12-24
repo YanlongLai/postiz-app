@@ -13,6 +13,10 @@ import {
   NotificationType,
 } from '@gitroom/nestjs-libraries/database/prisma/notifications/notification.service';
 import { Integration, Post, State } from '@prisma/client';
+import {
+  LATE_POST_MARK,
+  latePostReason,
+} from '@gitroom/orchestrator/activities/late.post';
 import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { ApplicationFailure } from '@temporalio/activity';
@@ -625,6 +629,16 @@ export class PostActivity {
     // retry of an already published post never reaches the provider again.
     const confirmed = await this.confirmedPublication(integration, posts);
     if (confirmed) return confirmed;
+
+    const late = latePostReason(posts[0]);
+    if (late) {
+      throw new BadBody(
+        integration.providerIdentifier,
+        JSON.stringify({}),
+        Buffer.from('{}'),
+        late
+      );
+    }
 
     // The channel still holds the account id of the login step: no page was
     // selected, so the platform would reject the post. Thrown as BadBody so
@@ -1269,7 +1283,8 @@ export class PostActivity {
       subject,
       message,
       sendEmail,
-      digest,
+      // one summary mail after an outage, not one mail for each late post
+      digest || message.includes(LATE_POST_MARK),
       type
     );
   }
