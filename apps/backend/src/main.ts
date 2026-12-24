@@ -20,6 +20,7 @@ import { PostValidationExceptionFilter } from '@gitroom/backend/api/routes/posts
 import { HttpExceptionFilter } from '@gitroom/nestjs-libraries/services/exception.filter';
 import { ConfigurationChecker } from '@gitroom/helpers/configuration/configuration.checker';
 import { startMcp } from '@gitroom/nestjs-libraries/chat/start.mcp';
+import { startOrExit } from '@gitroom/helpers/utils/startup.guard';
 
 async function start() {
   const app = await NestFactory.create(AppModule, {
@@ -125,6 +126,8 @@ async function start() {
     Logger.log(`🚀 Backend is running on: http://localhost:${port}`);
   } catch (e) {
     Logger.error(`Backend failed to start on port ${port}`, e);
+    // without this the process stays alive and does not listen
+    throw e;
   }
 }
 
@@ -144,4 +147,4 @@ function checkConfiguration() {
   }
 }
 
-start();
+startOrExit('Backend', start);
