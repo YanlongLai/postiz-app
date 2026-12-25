@@ -13,6 +13,10 @@ import {
   NotificationType,
 } from '@gitroom/nestjs-libraries/database/prisma/notifications/notification.service';
 import { Integration, Post, State } from '@prisma/client';
+import {
+  LATE_POST_MARK,
+  latePostReason,
+} from '@gitroom/orchestrator/activities/late.post';
 import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { ApplicationFailure } from '@temporalio/activity';
@@ -742,7 +746,20 @@ export class PostActivity {
                   integration.token,
                   mappedPosts,
                   integration
-                )
+                ),
+          // after the look-up of an earlier uncertain attempt: a post the
+          // platform already has is recorded, not reported as "not sent"
+          () => {
+            const late = latePostReason(posts[0]);
+            if (late) {
+              throw new BadBody(
+                integration.providerIdentifier,
+                JSON.stringify({}),
+                Buffer.from('{}'),
+                late
+              );
+            }
+          }
         )
     );
 
@@ -936,13 +953,15 @@ export class PostActivity {
     integration: Integration,
     posts: PublicationPost[],
     mappedPosts: (PostDetails & { replyToId?: string })[],
-    publish: () => Promise<PostResponse[]>
+    publish: () => Promise<PostResponse[]>,
+    beforeCreate?: () => void
   ): Promise<PostResponse[]> {
     const recovered = await this.reconcilePublications(
       integration,
       mappedPosts
     );
     if (recovered) return recovered;
+    beforeCreate?.();
     const result = await this.publishAttempt(integration, posts, publish);
     const provider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
@@ -1269,7 +1288,8 @@ export class PostActivity {
       subject,
       message,
       sendEmail,
-      digest,
+      // one summary mail after an outage, not one mail for each late post
+      digest || message.includes(LATE_POST_MARK),
       type
     );
   }
