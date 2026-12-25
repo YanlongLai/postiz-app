@@ -8,6 +8,7 @@ dayjs.extend(utc);
 
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from '@gitroom/orchestrator/app.module';
+import { startOrExit } from '@gitroom/helpers/utils/startup.guard';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -17,5 +18,4 @@ async function bootstrap() {
   console.log(`Orchestrator health check listening on port ${port}`);
 }
 
-
-bootstrap();
+startOrExit('Orchestrator', bootstrap);

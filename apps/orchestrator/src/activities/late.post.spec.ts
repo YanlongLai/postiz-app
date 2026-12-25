@@ -123,3 +123,142 @@ describe('a late post at the publish step', () => {
     await expect(activity({ releaseId: '123' }).run()).resolves.toMatchObject([{ id: 'p', releaseURL: 'u' }]);
   });
 });
+
+describe('a repeat post', () => {
+  const weekly = { publishDate: ago(61), intervalInDays: 7 };
+
+  it('is never limited, so the series goes on', () => {
+    expect(latePostReason(weekly, NOW)).toBeUndefined();
+    expect(latePostReason({ ...weekly, state: 'QUEUE' } as any, NOW)).toBeUndefined();
+  });
+});
+
+const service = (
+  provider: any,
+  rows: Record<string, any>,
+  identifier: string
+) => {
+  const posts = {
+    getPostById: jest.fn(async (id: string) => rows[id]),
+    updateTags: jest.fn(async (_org: string, list: unknown[]) => list),
+    updateMedia: jest.fn(async () => []),
+    updatePost: jest.fn(),
+    setPublishAttemptUncertain: jest.fn(),
+  };
+  return {
+    posts,
+    integration: { organizationId: 'org', providerIdentifier: identifier } as any,
+    activity: new PostActivity(
+      posts as any,
+      {} as any,
+      { getSocialIntegration: jest.fn(() => provider) } as any,
+      { decryptTokens: jest.fn(async (i: unknown) => i) } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any
+    ),
+  };
+};
+
+const lateMessage = {
+  type: 'bad_body',
+  message: expect.stringContaining(LATE_POST_MARK),
+};
+
+describe('a late post at the finalize step', () => {
+  const finalize = (
+    minutesLate: number,
+    identifier = 'instagram',
+    extra: Record<string, unknown> = {}
+  ) => {
+    const provider = {
+      editor: 'normal',
+      findRecentPublication: jest.fn(),
+      finalizePost: jest.fn(async () => ({
+        status: 'completed',
+        postId: '1',
+        releaseURL: 'u',
+      })),
+    };
+    const { activity, integration } = service(
+      provider,
+      {
+        p: {
+          publishDate: new Date(Date.now() - minutesLate * 60_000),
+          image: '[]',
+          content: 'hello',
+          settings: '{}',
+          state: 'QUEUE',
+          ...extra,
+        },
+      },
+      identifier
+    );
+    return {
+      provider,
+      run: () =>
+        activity.finalizePost(integration, { __publicationPost: { id: 'p' } }),
+    };
+  };
+
+  it('allows the processing time of an on time post', async () => {
+    await expect(finalize(110).run()).resolves.toMatchObject({ status: 'completed' });
+  });
+
+  it('does not publish past the limit', async () => {
+    const { run, provider } = finalize(125);
+    await expect(run()).rejects.toMatchObject(lateMessage);
+    expect(provider.finalizePost).not.toHaveBeenCalled();
+  });
+
+  it('leaves repeat posts and finalizers of live content alone', async () => {
+    await expect(finalize(9999, 'instagram', { intervalInDays: 7 }).run()).resolves.toMatchObject({ status: 'completed' });
+    await expect(finalize(9999, 'youtube').run()).resolves.toMatchObject({ status: 'completed' });
+  });
+});
+
+describe('a late comment', () => {
+  const comment = (
+    parentMinutesAgo: number,
+    delay = 0,
+    identifier = 'fake',
+    intervalInDays?: number
+  ) => {
+    const provider = {
+      editor: 'normal',
+      comment: jest.fn(async () => [{ id: 'c', postId: '2', releaseURL: 'u' }]),
+    };
+    const { activity, integration } = service(
+      provider,
+      {
+        c: { parentPostId: 'p', image: '[]', intervalInDays },
+        p: { publishedAt: new Date(Date.now() - parentMinutesAgo * 60_000) },
+      },
+      identifier
+    );
+    return {
+      provider,
+      run: () =>
+        activity.postComment('1', undefined, integration, [
+          { id: 'c', content: 'hi', settings: '{}', image: '[]', delay } as any,
+        ]),
+    };
+  };
+
+  it('is sent when it is on time after the post before it', async () => {
+    await expect(comment(1).run()).resolves.toHaveLength(1);
+    // planned a day after the post: not late
+    await expect(comment(1450, 1440).run()).resolves.toHaveLength(1);
+  });
+
+  it('is sent late under a repeat post', async () => {
+    await expect(comment(9999, 0, 'fake', 7).run()).resolves.toHaveLength(1);
+  });
+
+  it('is not sent long after its planned time', async () => {
+    const { run, provider } = comment(180);
+    await expect(run()).rejects.toMatchObject(lateMessage);
+    expect(provider.comment).not.toHaveBeenCalled();
+  });
+});

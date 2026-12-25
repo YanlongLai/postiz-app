@@ -35,6 +35,10 @@ function hasVideo(image: string | null | undefined): boolean {
   }
 }
 
+// The finalize step runs after the platform processed the media, which an on
+// time post may spend up to this long on.
+export const FINALIZE_GRACE_MINUTES = 60;
+
 /** The message to fail the post with, or undefined when it may be sent. */
 export function latePostReason(
   post: {
@@ -42,14 +46,16 @@ export function latePostReason(
     intervalInDays?: number | null;
     image?: string | null;
   },
-  now = Date.now()
+  now = Date.now(),
+  graceMinutes = 0
 ): string | undefined {
-  // A repeat post keeps its first publishDate for every later occurrence.
+  // A repeat post keeps its first publishDate for every later occurrence, and a
+  // failure ends the workflow before the next one is scheduled: never limited.
   if (!post?.publishDate || post.intervalInDays) return undefined;
   const planned = new Date(post.publishDate).getTime();
   if (!Number.isFinite(planned)) return undefined;
   const limit = limitMinutes(hasVideo(post.image) ? 'video' : 'post');
   const late = Math.floor((now - planned) / 60_000);
-  if (!limit || late <= limit) return undefined;
+  if (!limit || late <= limit + graceMinutes) return undefined;
   return `${LATE_POST_MARK} (${late} minutes after the planned time, limit ${limit}). Reschedule it to send it.`;
 }

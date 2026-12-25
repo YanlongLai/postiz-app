@@ -14,6 +14,7 @@ import {
 } from '@gitroom/nestjs-libraries/database/prisma/notifications/notification.service';
 import { Integration, Post, State } from '@prisma/client';
 import {
+  FINALIZE_GRACE_MINUTES,
   LATE_POST_MARK,
   latePostReason,
 } from '@gitroom/orchestrator/activities/late.post';
@@ -76,6 +77,25 @@ export const INSTAGRAM_TRANSIENT_MEDIA_ERRORS = [
 export const INSTAGRAM_MEDIA_RETRY_DELAYS_MS = [3 * 60 * 1000, 3 * 60 * 1000];
 export const INSTAGRAM_MEDIA_RETRY_BUDGET_MS = 6.5 * 60 * 1000;
 const INSTAGRAM_PROVIDERS = ['instagram', 'instagram-standalone'];
+// Instagram can refuse media_publish and publish all the same, and the look-up
+// right after it can miss that. Look again this long after the refusal before
+// the post is marked ERROR. media_publish is never sent a second time.
+export const INSTAGRAM_CONFIRM_AFTER_MS = [60_000, 180_000, 420_000];
+type RejectedPublish = {
+  at: string;
+  checks: number;
+  message: string;
+  json: string;
+  status?: number;
+};
+// Providers whose finalize step is what makes the post visible, in one go.
+// Others finalize content that is already live (a thumbnail, a label, the next
+// story frame or subreddit), where "not sent" would be wrong.
+const FINALIZE_PUBLISHES = [
+  ...INSTAGRAM_PROVIDERS,
+  'linkedin-page',
+  'threads',
+];
 
 export function isInstagramTransientMediaError(
   providerIdentifier: string,
@@ -375,7 +395,12 @@ export class PostActivity {
             mappedPosts,
             integration
           );
-        if (integration.providerIdentifier !== 'threads') return publish();
+        const assertOnTime = () =>
+          this.assertCommentNotLate(integration, posts[0]);
+        if (integration.providerIdentifier !== 'threads') {
+          await assertOnTime();
+          return publish();
+        }
         const confirmed = await this.confirmedPublication(integration, posts);
         if (confirmed) return confirmed;
         return this.publishWithReconciliation(
@@ -385,10 +410,70 @@ export class PostActivity {
             ...post,
             replyToId: lastPostId || postId,
           })),
-          publish
+          publish,
+          assertOnTime
         );
       })
     );
+  }
+
+  private throwIfLate(
+    integration: Integration,
+    post: Parameters<typeof latePostReason>[0],
+    graceMinutes = 0
+  ) {
+    const late = latePostReason(post, Date.now(), graceMinutes);
+    if (late) {
+      throw new BadBody(
+        integration.providerIdentifier,
+        JSON.stringify({}),
+        Buffer.from('{}'),
+        late
+      );
+    }
+  }
+
+  // A comment is planned `delay` minutes after the post or comment before it
+  // went out. Measured from that, not from the planned date of the post, so a
+  // comment under a post that was late but sent is not stopped.
+  private async assertCommentNotLate(integration: Integration, comment?: Post) {
+    if (!comment) return;
+    const row = await this._postService.getPostById(
+      comment.id,
+      integration.organizationId
+    );
+    // a failed comment would also end a repeat series
+    if (!row?.parentPostId || row.intervalInDays) return;
+    const parent = await this._postService.getPostById(
+      row.parentPostId,
+      integration.organizationId
+    );
+    if (!parent?.publishedAt) return;
+    const delay = Math.max(0, Number(comment.delay) || 0);
+    this.throwIfLate(integration, {
+      publishDate: new Date(
+        new Date(parent.publishedAt).getTime() + delay * 60_000
+      ),
+      image: row.image,
+    });
+  }
+
+  // After an outage a workflow can reach the finalize step long after the
+  // planned time. Repeat posts are left alone: the planned time of a later
+  // occurrence is not stored.
+  private assertFinalizeNotLate(
+    integration: Integration,
+    pendingData: any,
+    row: Pick<Post, 'publishDate' | 'intervalInDays' | 'image'>
+  ) {
+    if (
+      !FINALIZE_PUBLISHES.includes(integration.providerIdentifier) ||
+      pendingData?.postType === 'stories' ||
+      row.intervalInDays
+    ) {
+      return;
+    }
+    this.throwIfLate(integration, row, FINALIZE_GRACE_MINUTES);
   }
 
   @ActivityMethod()
@@ -749,17 +834,7 @@ export class PostActivity {
                 ),
           // after the look-up of an earlier uncertain attempt: a post the
           // platform already has is recorded, not reported as "not sent"
-          () => {
-            const late = latePostReason(posts[0]);
-            if (late) {
-              throw new BadBody(
-                integration.providerIdentifier,
-                JSON.stringify({}),
-                Buffer.from('{}'),
-                late
-              );
-            }
-          }
+          () => this.throwIfLate(integration, posts[0])
         )
     );
 
@@ -954,14 +1029,14 @@ export class PostActivity {
     posts: PublicationPost[],
     mappedPosts: (PostDetails & { replyToId?: string })[],
     publish: () => Promise<PostResponse[]>,
-    beforeCreate?: () => void
+    beforeCreate?: () => void | Promise<void>
   ): Promise<PostResponse[]> {
     const recovered = await this.reconcilePublications(
       integration,
       mappedPosts
     );
     if (recovered) return recovered;
-    beforeCreate?.();
+    await beforeCreate?.();
     const result = await this.publishAttempt(integration, posts, publish);
     const provider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
@@ -1047,6 +1122,9 @@ export class PostActivity {
       // Reconciliation needs the count, not media uploads/conversion.
       media: JSON.parse(row.image || '[]'),
     };
+    if (pendingData.__publishRejected) {
+      return this.confirmRejectedPublish(integration, pendingData, post);
+    }
     const recovered = await this.reconcilePublications(integration, [post]);
     if (recovered)
       return {
@@ -1062,10 +1140,130 @@ export class PostActivity {
       integration.providerIdentifier === 'linkedin-page'
         ? { ...pendingData, attempting: false, confirmed: false }
         : pendingData;
-    const result = mutation
-      ? await this.publishAttempt(integration, [original], () => run(data))
-      : await run(data);
+    if (mutation) this.assertFinalizeNotLate(integration, data, row);
+    let result: PendingCheckResponse;
+    try {
+      result = mutation
+        ? await this.publishAttempt(integration, [original], () => run(data))
+        : await run(data);
+    } catch (err) {
+      if (!mutation || !this.mayHavePublished(integration, data, err)) {
+        throw err;
+      }
+      console.error(
+        `Instagram publish of post ${id} failed, checking again later`,
+        err.message
+      );
+      // Handing back to the workflow instead of waiting here: its next steps
+      // only read, and a restarted worker cannot send the publish again.
+      const details = (err as any).details?.[0];
+      const rejected: RejectedPublish = {
+        at: new Date().toISOString(),
+        checks: 0,
+        message: err.message,
+        json: details?.json || '{}',
+        status: details?.status,
+      };
+      result = {
+        status: 'pending',
+        pendingData: { ...data, __publishRejected: rejected },
+      };
+    }
     return this.carryPublicationPost(result, original);
+  }
+
+  // Whether a failed finalize call may have left a post on Instagram: the
+  // platform answered media_publish with a refusal. A lost connection keeps its
+  // own path (the uncertain marker and the look-up before anything else).
+  private mayHavePublished(
+    integration: Integration,
+    pendingData: any,
+    err: unknown
+  ): err is BadBody {
+    return (
+      INSTAGRAM_PROVIDERS.includes(integration.providerIdentifier) &&
+      // the first carousel step only creates the invisible container
+      !(pendingData?.postType === 'carousel' && !pendingData?.carouselId) &&
+      err instanceof BadBody
+    );
+  }
+
+  private async confirmRejectedPublish(
+    integration: Integration,
+    pendingData: any,
+    post: PostDetails
+  ): Promise<PendingCheckResponse> {
+    const { __publishRejected, ...data } = pendingData;
+    const rejected: RejectedPublish = __publishRejected;
+    const since = new Date(rejected.at).getTime();
+    if (Date.now() - since < INSTAGRAM_CONFIRM_AFTER_MS[rejected.checks]) {
+      return { status: 'pending', pendingData };
+    }
+
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    const [accessToken, userToken] = integration.token.split('___');
+    let found: { postId: string; releaseURL: string } | undefined;
+    try {
+      found = await provider.findRecentPublication!(
+        integration,
+        userToken || accessToken,
+        post,
+        new Date(since - 5 * 60 * 1000)
+      );
+    } catch (err) {
+      console.error(
+        `Instagram look-up of post ${post.id} failed`,
+        (err as Error).message
+      );
+    }
+    if (!found) {
+      try {
+        // reads the container status only
+        const check = await provider.checkPostStatus!(
+          integration.token,
+          data,
+          integration
+        );
+        if (check.status === 'completed') found = check;
+      } catch (err) {
+        console.error(
+          `Instagram container check of post ${post.id} failed`,
+          (err as Error).message
+        );
+      }
+    }
+    if (found) {
+      await this._postService.updatePost(
+        post.id,
+        found.postId,
+        found.releaseURL
+      );
+      return {
+        status: 'completed',
+        postId: found.postId,
+        releaseURL: found.releaseURL,
+      };
+    }
+
+    const checks = rejected.checks + 1;
+    if (checks < INSTAGRAM_CONFIRM_AFTER_MS.length) {
+      return {
+        status: 'pending',
+        pendingData: {
+          ...pendingData,
+          __publishRejected: { ...rejected, checks },
+        },
+      };
+    }
+    throw new BadBody(
+      integration.providerIdentifier,
+      rejected.json,
+      '{}',
+      `${rejected.message}. Instagram did not show this post after ${checks} checks. Please check the account by hand before posting it again.`,
+      rejected.status
+    );
   }
 
   private async confirmedPublication(
