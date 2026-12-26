@@ -285,6 +285,12 @@ export class PostActivity {
     }
   }
 
+  // true when it is the first post of its channel with a note
+  @ActivityMethod()
+  async setPostNote(id: string, note: string) {
+    return this._postService.setNote(id, note);
+  }
+
   @ActivityMethod()
   async updatePost(id: string, postId: string, releaseURL: string) {
     await this._postService.updatePost(id, postId, releaseURL);
