@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
+import { s3EndpointOptions } from '@gitroom/nestjs-libraries/upload/s3.client.options';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { fileTypeFromBuffer } = require('file-type');
 
@@ -51,11 +52,14 @@ const {
   CLOUDFLARE_SECRET_ACCESS_KEY,
   CLOUDFLARE_BUCKETNAME,
   CLOUDFLARE_BUCKET_URL,
+  CLOUDFLARE_ENDPOINT,
+  CLOUDFLARE_REGION,
 } = process.env;
 
 const R2 = new S3Client({
-  region: 'auto',
-  endpoint: `https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+  // R2 takes 'auto'; other stores sign with their own region name
+  region: (CLOUDFLARE_ENDPOINT?.trim() && CLOUDFLARE_REGION) || 'auto',
+  ...s3EndpointOptions(CLOUDFLARE_ACCOUNT_ID!),
   credentials: {
     accessKeyId: CLOUDFLARE_ACCESS_KEY!,
     secretAccessKey: CLOUDFLARE_SECRET_ACCESS_KEY!,

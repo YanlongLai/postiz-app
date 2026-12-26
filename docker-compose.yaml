@@ -29,6 +29,8 @@ services:
       # CLOUDFLARE_BUCKETNAME: 'your-bucket-name'
       # CLOUDFLARE_BUCKET_URL: 'https://your-bucket-url.r2.cloudflarestorage.com/'
       # CLOUDFLARE_REGION: 'auto'
+      # CLOUDFLARE_ENDPOINT: 'https://s3.example.com' # S3-compatible store instead of R2
+      # CLOUDFLARE_FORCE_PATH_STYLE: 'true'
 
       # === Social Media API Settings
       X_URL: ''
