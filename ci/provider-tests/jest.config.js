@@ -36,6 +36,7 @@ module.exports = {
     '<rootDir>/libraries/nestjs-libraries/src/integrations/*.(spec|test).ts',
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/integrations/*.(spec|test).ts',
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/posts/*.(spec|test).ts',
+    '<rootDir>/libraries/nestjs-libraries/src/upload/*.(spec|test).ts',
     // Publish-path activities (2026-12-09): before this, green CI said nothing
     // about apps/orchestrator, which only ran locally.
     // post.activity.ts imports nestjs-temporal-core, which loads @nestjs/core and
