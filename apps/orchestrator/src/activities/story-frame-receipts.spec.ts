@@ -36,7 +36,7 @@ describe('receipt activity persistence plumbing', () => {
     else process.env.POSTIZ_WORKFLOW_VERSION = originalVersion;
   });
 
-  it.each([[undefined, 'postWorkflowV112'], ['V112', 'postWorkflowV112'], ['V113', 'postWorkflowV113']])(
+  it.each([[undefined, 'postWorkflowV112'], ['V112', 'postWorkflowV112'], ['V113', 'postWorkflowV113'], ['V114', 'postWorkflowDappgoV114']])(
     'missing-post recovery selects %s -> %s without changing existing workflow policy', async (version, expected) => {
       if (version !== undefined) process.env.POSTIZ_WORKFLOW_VERSION = version;
       const signalWithStart = jest.fn().mockResolvedValue(undefined);
@@ -56,7 +56,7 @@ describe('receipt activity persistence plumbing', () => {
   );
 
   it('invalid activation rejects missing-post recovery before querying or starting', async () => {
-    process.env.POSTIZ_WORKFLOW_VERSION = 'V114';
+    process.env.POSTIZ_WORKFLOW_VERSION = 'V999';
     const searchForMissingThreeHoursPosts = jest.fn();
     const signalWithStart = jest.fn();
     const activity = new PostActivity(
@@ -66,7 +66,7 @@ describe('receipt activity persistence plumbing', () => {
       null!
     );
     await expect(activity.searchForMissingThreeHoursPosts())
-      .rejects.toThrow('POSTIZ_WORKFLOW_VERSION must be V112 or V113');
+      .rejects.toThrow('POSTIZ_WORKFLOW_VERSION must be V112, V113 or V114');
     expect(searchForMissingThreeHoursPosts).not.toHaveBeenCalled();
     expect(signalWithStart).not.toHaveBeenCalled();
   });

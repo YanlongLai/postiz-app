@@ -15,7 +15,7 @@ assert.equal(upgrade.loadPlan().plan.version, 'postiz-v2.25.0');
 assert.equal(upgrade.loadPlanV2261().plan.version, 'postiz-v2.26.1');
 assert.equal(upgrade.loadPlanV2264().plan.version, 'postiz-v2.26.4');
 require('./verify-frontend-routes.cjs');
-assert.equal(process.version, 'v22.23.4');
+assert.equal(process.version, 'v22.24.0');
 assert.equal(execFileSync('pnpm', ['--version'], { encoding: 'utf8' }).trim(), '10.6.1');
 assert.equal(Prisma.prismaVersion.client, '6.5.0');
 const model = Prisma.dmmf.datamodel.models.find((item) => item.name === 'StoryFrameReceipt');
@@ -24,6 +24,7 @@ for (const name of ['postId', 'publicationId', 'frameIndex', 'platformId', 'conf
   assert(model.fields.some((field) => field.name === name), `missing receipt field ${name}`);
 }
 const workflows = require('/app/apps/orchestrator/dist/apps/orchestrator/src/workflows/index.js');
+assert.equal(typeof workflows.postWorkflowDappgoV114, 'function');
 assert.equal(typeof workflows.postWorkflowV113, 'function');
 assert.equal(typeof workflows.postWorkflowV112, 'function');
 for (const app of ['backend', 'orchestrator']) {
@@ -40,8 +41,10 @@ for (const app of ['backend', 'orchestrator']) {
   assert.equal(selectedPostWorkflow(), 'postWorkflowV112');
   process.env.POSTIZ_WORKFLOW_VERSION = 'V113';
   assert.equal(selectedPostWorkflow(), 'postWorkflowV113');
+  process.env.POSTIZ_WORKFLOW_VERSION = 'V114';
+  assert.equal(selectedPostWorkflow(), 'postWorkflowDappgoV114');
   process.env.POSTIZ_WORKFLOW_VERSION = 'invalid';
-  assert.throws(selectedPostWorkflow, /POSTIZ_WORKFLOW_VERSION must be V112 or V113/);
+  assert.throws(selectedPostWorkflow, /POSTIZ_WORKFLOW_VERSION must be V112, V113 or V114/);
 }
 for (const role of ['all', 'web', 'orchestrator']) {
   process.env.POSTIZ_PROCESS_ROLE = role;

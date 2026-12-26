@@ -2,8 +2,8 @@
 set -eu
 cd /app
 case "${POSTIZ_WORKFLOW_VERSION-V112}" in
-  V112|V113) ;;
-  *) echo 'POSTIZ_WORKFLOW_VERSION must be V112 or V113' >&2; exit 64 ;;
+  V112|V113|V114) ;;
+  *) echo 'POSTIZ_WORKFLOW_VERSION must be V112, V113 or V114' >&2; exit 64 ;;
 esac
 case "${POSTIZ_PROCESS_ROLE:-all}" in
   all|web) nginx ;;

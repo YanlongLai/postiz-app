@@ -46,6 +46,8 @@ module.exports = {
   ],
   testPathIgnorePatterns: [
     '/node_modules/',
+    // Upstream v2.31.0 vitest spec; run with the workspace's vitest.
+    '/integrations/social/linkedin\\.version\\.spec\\.ts$',
     // Needs packages this lane does not install
     '/database/prisma/posts/story-frame-receipts\\.spec\\.ts$',
   ],

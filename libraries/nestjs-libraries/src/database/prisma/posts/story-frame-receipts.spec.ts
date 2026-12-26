@@ -83,7 +83,7 @@ describe('Story frame receipt repository/service boundary', () => {
     }
   );
 
-  it.each([[undefined, 'postWorkflowV112'], ['V112', 'postWorkflowV112'], ['V113', 'postWorkflowV113']])(
+  it.each([[undefined, 'postWorkflowV112'], ['V112', 'postWorkflowV112'], ['V113', 'postWorkflowV113'], ['V114', 'postWorkflowDappgoV114']])(
     'actual startWorkflow selects %s -> %s', async (version, expected) => {
       if (version !== undefined) process.env.POSTIZ_WORKFLOW_VERSION = version;
       const start = jest.fn().mockResolvedValue(undefined);
@@ -94,13 +94,13 @@ describe('Story frame receipt repository/service boundary', () => {
     }
   );
 
-  it.each(['', 'V114', 'v113'])(
+  it.each(['', 'V999', 'v113'])(
     'invalid %s refuses start before touching existing executions', async (version) => {
       process.env.POSTIZ_WORKFLOW_VERSION = version;
       const getRawClient = jest.fn();
       await expect(service({}, { client: { getRawClient } })
         .startWorkflow('instagram', 'post', 'org', 'QUEUE'))
-        .rejects.toThrow('POSTIZ_WORKFLOW_VERSION must be V112 or V113');
+        .rejects.toThrow('POSTIZ_WORKFLOW_VERSION must be V112, V113 or V114');
       expect(getRawClient).not.toHaveBeenCalled();
     }
   );
