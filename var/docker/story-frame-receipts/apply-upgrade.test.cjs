@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const { mkdtempSync, writeFileSync, readFileSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
-const { CATALOG_SQL, applyV225: applyUpgrade, loadPlan, loadPlanV2261, loadPlanV2264, schemaDigest } = require('./apply-upgrade.cjs');
+const { CATALOG_SQL, applyV225: applyUpgrade, loadPlan, loadPlanV2261, loadPlanV2264, loadPlanV2310, schemaDigest } = require('./apply-upgrade.cjs');
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 const fixture = (t, options = {}) => {
   const directory = mkdtempSync(join(tmpdir(), 'postiz-upgrade-plan-'));
@@ -154,4 +154,12 @@ test('v2.26.4 plan rejects indexes, destructive SQL, changed bytes and a wrong v
   assert.throws(() => loadPlanV2264(fixture2264(t, { plan: { sql_sha256: '0'.repeat(64) } })), /plan_invalid/);
   assert.throws(() => loadPlanV2264(fixture2264(t, { plan: { version: 'postiz-v2.26.1' } })), /plan_invalid/);
   assert.throws(() => loadPlanV2264(fixture2264(t, { plan: { statement_count: 2 } })), /sql_invalid/);
+});
+
+test('v2.31.0 plan is two additive columns chained after v2.26.4', () => {
+  const v2310 = loadPlanV2310();
+  assert.equal(v2310.plan.version, 'postiz-v2.31.0');
+  assert.equal(v2310.statements.length, 2);
+  assert.equal(v2310.plan.baseline_sha256, loadPlanV2264().plan.target_sha256);
+  assert(v2310.statements.every((s) => /^ALTER TABLE "(?:Organization|Post)" ADD COLUMN/.test(s)));
 });

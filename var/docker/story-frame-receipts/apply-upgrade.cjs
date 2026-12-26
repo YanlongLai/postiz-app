@@ -87,6 +87,19 @@ function loadPlanV2264(directory = __dirname) {
   return { plan, statements, concurrent: [], indexNames: [] };
 }
 
+// v2.31.0: additive columns only, one transaction.
+function loadPlanV2310(directory = __dirname) {
+  const plan = JSON.parse(readFileSync(join(directory, 'upgrade-v2310.json'), 'utf8'));
+  const sql = readFileSync(join(directory, 'upgrade-v2310.sql'), 'utf8');
+  if (plan.version !== 'postiz-v2.31.0' ||
+      !['baseline_sha256', 'target_sha256', 'sql_sha256'].every((k) => isDigest(plan[k])) ||
+      digest(sql) !== plan.sql_sha256) fail('postiz_upgrade_plan_invalid');
+  const statements = splitStatements(sql);
+  if (statements.length !== plan.statement_count || !statements.length || DESTRUCTIVE_SQL.test(sql) ||
+      /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\b/i.test(sql)) fail('postiz_upgrade_sql_invalid');
+  return { plan, statements, concurrent: [], indexNames: [] };
+}
+
 // Catalog digest with the named indexes left out: the state between part 1
 // (committed) and part 2 (some or none of its indexes built yet).
 async function schemaDigestWithout(db, indexNames) {
@@ -175,17 +188,28 @@ async function applyV2264(db, { apply = false, directory = __dirname } = {}) {
   return { status, version: plan.version, sql_sha256: plan.sql_sha256 };
 }
 
+async function applyV2310(db, { apply = false, directory = __dirname } = {}) {
+  const { plan, statements } = loadPlanV2310(directory);
+  const status = await applyTransactional(db, plan, statements,
+    async (tx) => (await schemaDigest(tx)) === plan.target_sha256,
+    { apply, lockName: 'dappgo-postiz-upgrade-v2310' });
+  return { status, version: plan.version, sql_sha256: plan.sql_sha256 };
+}
+
 // Plans run in order; a later plan's baseline is the earlier plan's target.
 // A database already past a plan reports it verified instead of failing its baseline.
 async function applyUpgrade(db, { apply = false, directory = __dirname } = {}) {
+  const v2310 = loadPlanV2310(directory);
   const v2264 = loadPlanV2264(directory);
   const v2261 = loadPlanV2261(directory);
   const v225 = loadPlan(directory);
   if (v2261.plan.baseline_sha256 !== v225.plan.target_sha256 ||
-      v2264.plan.baseline_sha256 !== v2261.plan.target_sha256) fail('postiz_upgrade_plan_chain_invalid');
+      v2264.plan.baseline_sha256 !== v2261.plan.target_sha256 ||
+      v2310.plan.baseline_sha256 !== v2264.plan.target_sha256) fail('postiz_upgrade_plan_chain_invalid');
   const verified = (p) => ({ status: 'verified', version: p.plan.version, sql_sha256: p.plan.sql_sha256 });
   const full = await schemaDigest(db);
-  const past2261 = full === v2264.plan.target_sha256;
+  const past2264 = full === v2310.plan.target_sha256;
+  const past2261 = past2264 || full === v2264.plan.target_sha256;
   const past225 = past2261 || full === v2261.plan.target_sha256 ||
     (await schemaDigestWithout(db, v2261.indexNames)) === v2261.plan.intermediate_sha256;
   const first = past225 ? verified(v225) : await applyV225(db, { apply, directory });
@@ -193,10 +217,11 @@ async function applyUpgrade(db, { apply = false, directory = __dirname } = {}) {
   const second = past2261
     ? { ...verified(v2261), concurrent_sql_sha256: v2261.plan.concurrent_sql_sha256 }
     : await applyV2261(db, { apply, directory });
-  const third = await applyV2264(db, { apply, directory });
-  const plans = [first, second, third];
+  const third = past2264 ? verified(v2264) : await applyV2264(db, { apply, directory });
+  const fourth = await applyV2310(db, { apply, directory });
+  const plans = [first, second, third, fourth];
   const status = plans.every((p) => p.status === 'verified') ? 'verified' : 'applied';
-  return { status, version: v2264.plan.version, plans };
+  return { status, version: v2310.plan.version, plans };
 }
 
 if (require.main === module) {
@@ -212,5 +237,5 @@ if (require.main === module) {
       .finally(() => db.$disconnect());
   }
 }
-module.exports = { CATALOG_SQL, schemaDigest, schemaDigestWithout, loadPlan, loadPlanV2261, loadPlanV2264,
-  applyV225, applyV2261, applyV2264, applyUpgrade };
+module.exports = { CATALOG_SQL, schemaDigest, schemaDigestWithout, loadPlan, loadPlanV2261, loadPlanV2264, loadPlanV2310,
+  applyV225, applyV2261, applyV2264, applyV2310, applyUpgrade };
