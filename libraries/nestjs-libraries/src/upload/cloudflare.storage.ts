@@ -17,6 +17,7 @@ import axios from 'axios';
 import { isSafePublicHttpsUrl } from '@gitroom/nestjs-libraries/dtos/webhooks/webhook.url.validator';
 import { ssrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { parseDataUrl } from '@gitroom/nestjs-libraries/upload/data.url';
+import { s3EndpointOptions } from '@gitroom/nestjs-libraries/upload/s3.client.options';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { fileTypeFromBuffer } = require('file-type');
 
@@ -47,13 +48,13 @@ class CloudflareStorage implements IUploadProvider {
     private _uploadUrl: string
   ) {
     this._client = new S3Client({
-      endpoint: `https://${accountID}.r2.cloudflarestorage.com`,
       region,
       credentials: {
         accessKeyId: accessKey,
         secretAccessKey: secretKey,
       },
       requestChecksumCalculation: 'WHEN_REQUIRED',
+      ...s3EndpointOptions(accountID),
     });
 
     this._client.middlewareStack.add(
