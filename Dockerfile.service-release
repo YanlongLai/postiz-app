@@ -1,12 +1,16 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-# Reuse reviewed OS/native tooling, not the previous overlay's dependencies.
-# v2.26.1 port: upstream requires Node 22.23.4 (package.json engines). The
-# reviewed base (Debian bookworm) carries Node 22.20.0, so both stages take the
-# node binary from the official node:22.23.4-bookworm-slim image (same distro
-# and glibc; pnpm, pm2 and the OS tooling stay the base's).
+# Both stages start from the official node image, pinned by digest: the build
+# depends on no earlier DappGo image, and the released image carries no old
+# layer, build tool, package store or build cache.
+# v2.26.1 port: upstream requires Node 22.23.4 (package.json engines).
 FROM node@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS node-22-23-4
-FROM ghcr.io/yanlonglai/postiz-app@sha256:79edf72054bef8a2d1f28378d3060ddec1d1c76578a4bdfac2a9826b197fa40d AS builder
-COPY --from=node-22-23-4 /usr/local/bin/node /usr/local/bin/node
+FROM node-22-23-4 AS deps
+# Compiler tools for native modules; none of them reach the release stage.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates g++ make python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm --no-update-notifier --no-fund --global install pnpm@10.6.1
+ENV NEXT_PUBLIC_VERSION=mkt-049-linkedin-analytics-refresh-20260917
 WORKDIR /release
 ENV STORAGE_PROVIDER=local
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /release/
@@ -22,22 +26,36 @@ RUN test "$(node --version)" = v22.23.4 \
     && test "$(pnpm --version)" = 10.6.1 \
     && DATABASE_URL=postgresql://isolated:unused@127.0.0.1:1/isolated pnpm install --frozen-lockfile
 # Application edits no longer invalidate the locked dependency-install layer.
+FROM deps AS builder
 ENV NODE_OPTIONS=--max-old-space-size=3072 RAYON_NUM_THREADS=2
 COPY . /release
 RUN pnpm --filter ./apps/backend run build
 RUN pnpm --filter ./apps/orchestrator run build
 RUN pnpm --filter ./apps/frontend run build --webpack \
     && node var/docker/story-frame-receipts/verify-frontend-routes.cjs \
-    && node var/docker/story-frame-receipts/build-workflow-bundle.cjs
-FROM ghcr.io/yanlonglai/postiz-app@sha256:79edf72054bef8a2d1f28378d3060ddec1d1c76578a4bdfac2a9826b197fa40d AS release
-COPY --from=node-22-23-4 /usr/local/bin/node /usr/local/bin/node
-# Image-local only: replace the inherited source tree, including deleted routes.
-# Merely COPY-ing on top would resurrect files removed by the upstream release.
-RUN test -d /app && mv /app /inherited-app && mkdir /app \
-    && rm -rf /inherited-app
+    && node var/docker/story-frame-receipts/build-workflow-bundle.cjs \
+    && rm -rf apps/frontend/.next/cache node-compile-cache
+# Dependencies come from the deps stage into their own layer, never from here.
+RUN rm -rf node_modules
+# Runtime: the same node image as above plus only what start.sh needs.
+FROM node-22-23-4 AS release
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates nginx openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm --no-update-notifier --no-fund --global install pnpm@10.6.1 pm2@7.0.4 \
+    && npm cache clean --force \
+    && addgroup --system www \
+    && adduser --system --ingroup www --home /www --shell /usr/sbin/nologin www \
+    && mkdir -p /www \
+    && chown -R www:www /www /var/lib/nginx
+COPY var/docker/nginx.conf /etc/nginx/nginx.conf
 WORKDIR /app
+# Order matters: dependencies first, so a code-only change ships only the
+# layers after this one (as long as the builder keeps its install cache).
+COPY --from=deps /release/node_modules /app/node_modules
 COPY --from=builder /release/ /app/
 COPY --chmod=0444 artifacts/STORY-FRAME-RECEIPTS-20261008/migration.sql /app/var/docker/story-frame-receipts/migration.sql
+ENV NEXT_PUBLIC_VERSION=mkt-049-linkedin-analytics-refresh-20260917
 ENV NODE_OPTIONS="" POSTIZ_WORKFLOW_VERSION=V112 POSTIZ_PREBUILT_WORKFLOWS=true
 # No db-push, reset or publisher is invoked by the build or schema validation.
 ENTRYPOINT ["/bin/sh", "/app/var/docker/story-frame-receipts/start.sh"]
