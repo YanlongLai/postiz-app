@@ -28,3 +28,12 @@ reports
 **/.ai001-*
 **/.venv*
 artifacts/SERVICE-UPGRADE-HARDENING-20261008
+# Local build output, caches and tool state never belong in an image.
+**/dist
+**/.next
+**/.turbo
+**/coverage
+**/*.tsbuildinfo
+**/*.log
+**/.DS_Store
+.claude
