@@ -1,3 +1,4 @@
+import { ownUploadFile } from '@gitroom/nestjs-libraries/upload/own.upload.file';
 import {
   AnalyticsData,
   AuthTokenDetails,
@@ -510,6 +511,7 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   // Resolves the total byte size of the media without loading it into memory:
   // a HEAD request for remote URLs, statSync for local files.
   private async youtubeMediaSize(path: string): Promise<number> {
+    path = ownUploadFile(path) ?? path;
     if (path.indexOf('http') === 0) {
       // the media path is user-influenced, keep the SSRF-safe dispatcher that
       // this.fetch applies to every other outbound request. identity encoding
@@ -540,6 +542,7 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   // never hold the whole file in memory: a ranged GET for remote URLs, a ranged
   // read stream for local files.
   private async youtubeChunkStream(path: string, start: number, end: number) {
+    path = ownUploadFile(path) ?? path;
     if (path.indexOf('http') === 0) {
       // identity encoding so the store keeps content-length and can answer
       // with the requested range: a transformed (compressed) response loses
@@ -961,18 +964,21 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
       const youtubeClient = youtube(client);
 
       try {
+        const ownThumbnail = ownUploadFile(pendingData.thumbnail);
         await this.runInConcurrent(async () => {
           try {
             return await youtubeClient.thumbnails.set({
               videoId,
               media: {
-                body: (
-                  await this.getSsrfSafeAxios()({
-                    url: pendingData.thumbnail,
-                    method: 'GET',
-                    responseType: 'stream',
-                  })
-                ).data,
+                body: ownThumbnail
+                  ? createReadStream(ownThumbnail)
+                  : (
+                      await this.getSsrfSafeAxios()({
+                        url: pendingData.thumbnail,
+                        method: 'GET',
+                        responseType: 'stream',
+                      })
+                    ).data,
               },
             });
           } catch (err: any) {

@@ -1,3 +1,4 @@
+import { ownUploadFile } from '@gitroom/nestjs-libraries/upload/own.upload.file';
 import {
   AnalyticsData,
   AuthTokenDetails,
@@ -863,6 +864,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
   // read stream for local files. `release` drops the source when the upload
   // ends without reading it to the end, so its connection is not held open.
   private async tiktokChunkStream(path: string, start: number, end: number) {
+    path = ownUploadFile(path) ?? path;
     if (path.indexOf('http') === 0) {
       const controller = new AbortController();
       // identity encoding so the store keeps content-length and can answer
