@@ -36,8 +36,10 @@ import {
   minifyPosts,
 } from '@gitroom/helpers/utils/posts.list.minify';
 import { getSsrfSafeAxios } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
+import { ownUploadFile } from '@gitroom/nestjs-libraries/upload/own.upload.file';
 import sharp from 'sharp';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
+import { readFileSync } from 'fs';
 import { Readable } from 'stream';
 import { resolve, sep } from 'path';
 import { OpenaiService } from '@gitroom/nestjs-libraries/openai/openai.service';
@@ -847,11 +849,16 @@ export class PostsService {
               imageUpdateNeeded = true;
               // the media url is user-influenced, so it goes through the same
               // SSRF-safe client as the providers' media reads
-              const response = await getSsrfSafeAxios().get(m.url, {
-                responseType: 'arraybuffer',
-              });
-
-              const imageBuffer = Buffer.from(response.data);
+              const ownFile = ownUploadFile(m.url);
+              const imageBuffer = ownFile
+                ? readFileSync(ownFile)
+                : Buffer.from(
+                    (
+                      await getSsrfSafeAxios().get(m.url, {
+                        responseType: 'arraybuffer',
+                      })
+                    ).data
+                  );
 
               // Use sharp to get the metadata of the image
               const buffer = await sharp(imageBuffer)
