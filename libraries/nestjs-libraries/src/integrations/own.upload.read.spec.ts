@@ -7,9 +7,16 @@ jest.mock(
 );
 // Virtual: the slim CI lane (ci/provider-tests) does not install googleapis.
 jest.mock('googleapis', () => ({ google: {} }), { virtual: true });
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { basename, join } from 'path';
 import { getSsrfSafeAxios } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { ownUploadFile } from '@gitroom/nestjs-libraries/upload/own.upload.file';
 import { SocialAbstract } from './social.abstract';
@@ -86,12 +93,70 @@ describe('our own uploads are read from disk', () => {
   it.each([
     ['another host', 'https://cdn.example.test/uploads/2026/12/27/a.mp4'],
     ['a look-alike host', 'https://postiz.example.test.evil/uploads/a.mp4'],
+    ['another case of the prefix', url.replace('/uploads/', '/Uploads/')],
     ['a missing file', 'https://postiz.example.test/uploads/none.mp4'],
     ['a directory', 'https://postiz.example.test/uploads/2026'],
     ['a query', `${url}?v=2`],
-    ['a climb out', 'https://postiz.example.test/uploads/../../etc/hosts'],
   ])('leaves %s to HTTP', (_, other) => {
     expect(ownUploadFile(other)).toBeUndefined();
+  });
+
+  // every target below really exists, so only the helper's checks refuse it
+  describe('nothing outside the upload directory is read', () => {
+    const uploads = 'https://postiz.example.test/uploads/';
+    let outside: string;
+
+    beforeEach(() => {
+      outside = mkdtempSync(join(tmpdir(), 'own-outside-'));
+      writeFileSync(join(outside, 'secret.txt'), 'secret');
+    });
+    afterEach(() => rmSync(outside, { recursive: true, force: true }));
+
+    it('refuses to climb out with ..', () => {
+      const climb = `../${basename(outside)}/secret.txt`;
+      expect(existsSync(`${directory}/${climb}`)).toBe(true);
+      expect(ownUploadFile(uploads + climb)).toBeUndefined();
+      expect(ownUploadFile(`${uploads}2026/../${climb}`)).toBeUndefined();
+      // the same file on a case-insensitive filesystem (macOS)
+      expect(
+        ownUploadFile(`${uploads}../${basename(outside)}/SECRET.TXT`)
+      ).toBeUndefined();
+    });
+
+    it('does not take an absolute path or decode a separator', () => {
+      expect(
+        ownUploadFile(`${uploads}/${join(outside, 'secret.txt')}`)
+      ).toBeUndefined();
+      writeFileSync(join(directory, '..%2Fa.mp4'), 'x');
+      expect(ownUploadFile(`${uploads}..%2Fa.mp4`)).toBeUndefined();
+    });
+
+    it('refuses symlinks, to a file or through a folder', () => {
+      symlinkSync(join(outside, 'secret.txt'), join(directory, 'file.mp4'));
+      symlinkSync(outside, join(directory, 'folder'));
+      symlinkSync(
+        join(directory, '2026/12/27/a.mp4'),
+        join(directory, 'inside.mp4')
+      );
+      expect(ownUploadFile(`${uploads}file.mp4`)).toBeUndefined();
+      expect(ownUploadFile(`${uploads}folder/secret.txt`)).toBeUndefined();
+      expect(ownUploadFile(`${uploads}inside.mp4`)).toBeUndefined();
+    });
+
+    it('still reads when the upload directory itself is a symlink', () => {
+      symlinkSync(directory, join(outside, 'uploads'));
+      process.env.UPLOAD_DIRECTORY = join(outside, 'uploads');
+      expect(ownUploadFile(url)).toBe(
+        join(outside, 'uploads/2026/12/27/a.mp4')
+      );
+    });
+  });
+
+  it('leaves an empty file to HTTP', () => {
+    writeFileSync(join(directory, 'empty.mp4'), '');
+    expect(
+      ownUploadFile('https://postiz.example.test/uploads/empty.mp4')
+    ).toBeUndefined();
   });
 
   it('is only for local storage', () => {

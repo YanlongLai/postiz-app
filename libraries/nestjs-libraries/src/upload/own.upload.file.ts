@@ -1,4 +1,4 @@
-import { statSync } from 'fs';
+import { accessSync, constants, lstatSync, realpathSync } from 'fs';
 import { resolve, sep } from 'path';
 
 /**
@@ -25,12 +25,20 @@ export function ownUploadFile(url: string): string | undefined {
 
   const base = resolve(UPLOAD_DIRECTORY);
   const file = resolve(base, `./${url.slice(prefix.length)}`);
-  if (!file.startsWith(base + sep)) {
-    return undefined;
-  }
-
   try {
-    return statSync(file).isFile() ? file : undefined;
+    // where the file really is, after `..` and every symlink on the way
+    if (!realpathSync(file).startsWith(realpathSync(base) + sep)) {
+      return undefined;
+    }
+
+    // a symlink is never an upload, and an empty or unreadable file is left to
+    // the web server, which reports it
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size === 0) {
+      return undefined;
+    }
+    accessSync(file, constants.R_OK);
+    return file;
   } catch {
     return undefined;
   }
