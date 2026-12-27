@@ -1,0 +1,10 @@
+# False positives only. Each entry is pinned to one upstream commit, file, rule and line,
+# so anything new is still detected.
+#
+# i18n.lock (lingo.dev) maps a translation key name to the 32-hex checksum of its English text.
+# Where the key name contains "api", "facebook" and the like, gitleaks reads the checksum as a key.
+f9aa228d04884fa169fbc55359e325d3a23420f7:i18n.lock:generic-api-key:1164
+0ea62f5193067e0d93bec7e1685c0623a2fafed6:i18n.lock:generic-api-key:947
+bffedf2921cc5b1caf3d950576627a87c8613daa:i18n.lock:facebook-secret:943
+791d42c4848ad2e12be478a09fdf163892532dc3:i18n.lock:generic-api-key:766
+7b29d401dcfb3804e7689c4518500f1b285d26ff:i18n.lock:generic-api-key:729
