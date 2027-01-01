@@ -86,6 +86,7 @@ function setup(options: {
         row.settings = JSON.stringify(current);
       }
     ),
+    updateResolvedRelease: jest.fn(async () => {}),
     updatePost: jest.fn(async (_id: string, postId: string, url: string) => {
       Object.assign(row, {
         releaseId: postId,

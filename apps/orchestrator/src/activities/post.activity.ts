@@ -1008,26 +1008,63 @@ export class PostActivity {
     }
   }
 
+  // The marker is written before the create and removed once the outcome is on
+  // the row, so a worker that dies in between leaves it: the next attempt then
+  // asks the platform first (reconcilePublications). Without it, a worker that
+  // died in its first 15 seconds looked like one that never started, and the
+  // workflow sent the post a second time (lab, 2027-01-01).
   private async publishAttempt<T>(
     integration: Integration,
     posts: PublicationPost[],
-    publish: () => Promise<T>
+    publish: () => Promise<T>,
+    published: (result: T) => { id: string; postId: string; url: string }[],
+    lookup = true
   ): Promise<T> {
     const startedAt = new Date().toISOString();
+    const mark = async (at?: string) => {
+      for (const post of posts) {
+        await this._postService.setPublishAttemptUncertain(
+          post.id,
+          integration.organizationId,
+          at
+        );
+      }
+    };
+    if (lookup) await mark(startedAt);
+
+    let result: T;
     try {
-      return await publish();
+      result = await publish();
     } catch (err) {
       if (isTransientNetworkError(err) && !isBeforeConnectError(err)) {
-        for (const post of posts) {
-          await this._postService.setPublishAttemptUncertain(
-            post.id,
-            integration.organizationId,
-            startedAt
-          );
-        }
+        if (!lookup) await mark(startedAt);
+      } else if (lookup) {
+        // refused, or never reached the platform: nothing to look up. A failed
+        // write leaves the marker, which only costs the next attempt a look-up.
+        await mark().catch(() => {});
       }
       throw err;
     }
+
+    if (lookup) {
+      // The platform has it: nothing from here on may fail the activity, a
+      // failed activity is published again.
+      try {
+        for (const { id, postId, url } of published(result)) {
+          if (!postId) continue;
+          await this._postService.updateResolvedRelease(
+            id,
+            integration.organizationId,
+            postId,
+            url
+          );
+        }
+        await mark();
+      } catch (err) {
+        console.error('Could not store the result of a publish', err);
+      }
+    }
+    return result;
   }
 
   private async publishWithReconciliation(
@@ -1043,9 +1080,22 @@ export class PostActivity {
     );
     if (recovered) return recovered;
     await beforeCreate?.();
-    const result = await this.publishAttempt(integration, posts, publish);
     const provider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
+    );
+    const result = await this.publishAttempt(
+      integration,
+      posts,
+      publish,
+      (responses) =>
+        (responses || [])
+          .filter((response) => response.status !== 'pending')
+          .map(({ id, postId, releaseURL }) => ({
+            id,
+            postId,
+            url: releaseURL,
+          })),
+      mappedPosts.every((post) => this.reconciliationEnabled(provider, post))
     );
     return result?.map((response) => {
       const post = posts.find((post) => post.id === response.id);
@@ -1150,7 +1200,15 @@ export class PostActivity {
     let result: PendingCheckResponse;
     try {
       result = mutation
-        ? await this.publishAttempt(integration, [original], () => run(data))
+        ? await this.publishAttempt(
+            integration,
+            [original],
+            () => run(data),
+            (done) =>
+              done.status === 'completed'
+                ? [{ id, postId: done.postId, url: done.releaseURL }]
+                : []
+          )
         : await run(data);
     } catch (err) {
       if (!mutation || !this.mayHavePublished(integration, data, err)) {

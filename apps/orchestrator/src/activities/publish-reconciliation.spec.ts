@@ -86,6 +86,9 @@ function setup(Provider: any = ThreadsProvider, settings: any = {}) {
     updatePost: jest.fn(async (_id, postId, releaseURL) =>
       Object.assign(row, { releaseId: postId, releaseURL, state: 'PUBLISHED' })
     ),
+    updateResolvedRelease: jest.fn(async (_id, _org, releaseId, releaseURL) =>
+      Object.assign(row, { releaseId, releaseURL })
+    ),
     getStoryFrameReceipts: jest.fn(async () => ({ receipts: [] })),
   };
   const activity = new PostActivity(
@@ -247,6 +250,70 @@ describe.each(providers)('%p publish reconciliation', (Provider) => {
   });
 });
 
+// An update, a crash or a lost node ends the worker between the create and its
+// result. Under 15 seconds no heartbeat was recorded, so the workflow runs the
+// activity again: it must ask the platform before it sends.
+describe.each(providers)('%p worker stopped during the create', (Provider) => {
+  const stopped = async (t: ReturnType<typeof setup>) => {
+    let entered: () => void;
+    const reached = new Promise<void>((resolve) => (entered = resolve));
+    t.publish.mockImplementationOnce(() => {
+      entered();
+      return new Promise(() => {}); // the process is gone, nothing returns
+    });
+    void t.activity.postSocial(t.integration, [t.input]);
+    await reached;
+    expect(JSON.parse(t.row.settings).publishAttemptUncertainAt).toBe(
+      acceptedAt
+    );
+  };
+
+  it('does not send again what the platform accepted', async () => {
+    const t = setup(Provider);
+    await stopped(t);
+    global.fetch = jest.fn().mockResolvedValue(response(recent(t.provider)));
+    await expect(
+      t.activity.postSocial(t.integration, [t.input])
+    ).resolves.toEqual([expect.objectContaining({ postId: 'recovered' })]);
+    expect(t.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends once what the platform never got', async () => {
+    const t = setup(Provider);
+    await stopped(t);
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(
+        response(
+          t.provider.identifier === 'linkedin-page'
+            ? { elements: [] }
+            : { data: [] }
+        )
+      )
+      .mockResolvedValueOnce(response({ id: 'new' }));
+    await expect(
+      t.activity.postSocial(t.integration, [t.input])
+    ).resolves.toEqual([expect.objectContaining({ postId: 'new' })]);
+    expect(t.publish).toHaveBeenCalledTimes(2);
+    expect(t.row.releaseId).toBe('new');
+    expect(
+      JSON.parse(t.row.settings).publishAttemptUncertainAt
+    ).toBeUndefined();
+  });
+});
+
+it('a result that cannot be stored never fails a published post', async () => {
+  const t = setup();
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+  t.service.updateResolvedRelease.mockRejectedValue(new Error('database gone'));
+  global.fetch = jest.fn().mockResolvedValue(response({ id: 'new' }));
+  await expect(
+    t.activity.postSocial(t.integration, [t.input])
+  ).resolves.toEqual([expect.objectContaining({ postId: 'new' })]);
+  // the marker stays: a repeat looks the post up first
+  expect(JSON.parse(t.row.settings).publishAttemptUncertainAt).toBe(acceptedAt);
+});
+
 describe('uncertainty classification and compatibility', () => {
   it.each([
     new BadBody('threads', '{}', '{}', 'rejected'),
@@ -254,11 +321,11 @@ describe('uncertainty classification and compatibility', () => {
       cause: { code: 'ETIMEDOUT', syscall: 'connect' },
     }),
     new Error('validation failed'),
-  ])('does not mark a non-ambiguous failure: %p', async (error) => {
-    const { activity, integration, input, publish, service } = setup();
+  ])('leaves no marker after a non-ambiguous failure: %p', async (error) => {
+    const { activity, integration, input, publish, row } = setup();
     publish.mockRejectedValue(error);
     await expect(activity.postSocial(integration, [input])).rejects.toBe(error);
-    expect(service.setPublishAttemptUncertain).not.toHaveBeenCalled();
+    expect(JSON.parse(row.settings).publishAttemptUncertainAt).toBeUndefined();
   });
 
   it('retains existing publishing behavior for a provider without lookup', async () => {

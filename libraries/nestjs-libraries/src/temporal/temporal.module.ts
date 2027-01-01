@@ -78,6 +78,9 @@ export const getTemporalModule = (
                     // Sending every 15s keeps the recorded heartbeat fresh even
                     // when individual sends fail or fire late.
                     maxHeartbeatThrottleInterval: '15s',
+                    // a stopping worker finishes what runs (orchestrator
+                    // drain.ts) instead of cancelling it at once
+                    shutdownGraceTime: '10 minutes',
                   },
                 };
               }),
