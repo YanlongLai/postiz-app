@@ -42,6 +42,19 @@ export const setHeartbeatDetails = (details: string) => {
   }
 };
 
+// DappGo: sent before a create that no look-up can check (comments, TikTok,
+// YouTube, stories). A heartbeat timeout without details reads as "never
+// started" and the workflow sends again; with details the outcome is unknown,
+// so a worker that dies in its first 15 seconds can no longer post twice.
+export const heartbeatNow = () => {
+  try {
+    const ctx = Context.current() as any;
+    ctx.heartbeat(readDetails(ctx) || 'publishing');
+  } catch (err) {
+    /**empty - not inside an activity**/
+  }
+};
+
 export const withHeartbeat = async <T>(fn: () => Promise<T>): Promise<T> => {
   // Mark the activity as entered before anything can block. If a timed-out
   // activity carries no details at all, it never got this far - meaning the

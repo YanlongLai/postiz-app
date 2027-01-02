@@ -29,6 +29,7 @@ jest.mock('@gitroom/helpers/utils/timer', () => ({
   timer: jest.fn(async () => {}),
 }));
 import { PostActivity } from './post.activity';
+import * as heartbeat from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import { ThreadsProvider } from '@gitroom/nestjs-libraries/integrations/social/threads.provider';
 import { FacebookProvider } from '@gitroom/nestjs-libraries/integrations/social/facebook.provider';
 import { InstagramProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.provider';
@@ -312,6 +313,26 @@ it('a result that cannot be stored never fails a published post', async () => {
   ).resolves.toEqual([expect.objectContaining({ postId: 'new' })]);
   // the marker stays: a repeat looks the post up first
   expect(JSON.parse(t.row.settings).publishAttemptUncertainAt).toBe(acceptedAt);
+});
+
+// A worker that dies before its first heartbeat reads as "never started" and
+// the create runs again: where nothing can be looked up, say it started.
+describe('a create that cannot be looked up', () => {
+  it.each([
+    ['a provider without lookup', false, 1],
+    ['a provider with lookup', true, 0],
+  ])('heartbeats before the create: %s', async (_name, lookup, beats) => {
+    const { activity, provider, integration, input, publish } = setup();
+    const beat = jest.spyOn(heartbeat, 'heartbeatNow');
+    if (!lookup) provider.findRecentPublication = undefined;
+    publish.mockImplementationOnce(async () => {
+      expect(beat).toHaveBeenCalledTimes(beats);
+      return [{ id: input.id, postId: 'new', releaseURL: 'url' }] as any;
+    });
+    await activity.postSocial(integration, [input]);
+    expect(publish).toHaveBeenCalledTimes(1);
+    beat.mockRestore();
+  });
 });
 
 describe('uncertainty classification and compatibility', () => {

@@ -44,6 +44,7 @@ import {
 } from '@gitroom/nestjs-libraries/temporal/temporal.search.attribute';
 import { SubscriptionService } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/subscription.service';
 import {
+  heartbeatNow,
   setHeartbeatDetails,
   withHeartbeat,
 } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
@@ -405,6 +406,7 @@ export class PostActivity {
           this.assertCommentNotLate(integration, posts[0]);
         if (integration.providerIdentifier !== 'threads') {
           await assertOnTime();
+          heartbeatNow();
           return publish();
         }
         const confirmed = await this.confirmedPublication(integration, posts);
@@ -1031,6 +1033,7 @@ export class PostActivity {
       }
     };
     if (lookup) await mark(startedAt);
+    else heartbeatNow();
 
     let result: T;
     try {
