@@ -38,6 +38,7 @@ import {
   metaRetryUnsafe,
 } from './post.activity';
 import { timer } from '@gitroom/helpers/utils/timer';
+import { announceStop } from '@gitroom/orchestrator/stopping';
 import { InstagramProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.provider';
 import { InstagramStandaloneProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.standalone.provider';
 import { FacebookProvider } from '@gitroom/nestjs-libraries/integrations/social/facebook.provider';
@@ -453,5 +454,19 @@ describe('Meta transient Graph errors (Facebook and Instagram)', () => {
       'page_777',
       'https://www.facebook.com/page_777'
     );
+  });
+});
+
+// Last in the file: a process that was told to stop stays that way.
+describe('an update during the wait', () => {
+  it('ends the wait, tries once more and then gives up with the real error', async () => {
+    (timer as jest.Mock).mockImplementation(() => new Promise(() => {}));
+    const { publish, run } = setup();
+    const error = failure(INSTAGRAM_TRANSIENT_MEDIA_ERRORS[0]);
+    publish.mockRejectedValue(error);
+    const result = expect(run()).rejects.toBe(error);
+    setTimeout(announceStop, 50);
+    await result;
+    expect(publish).toHaveBeenCalledTimes(2);
   });
 });

@@ -34,6 +34,7 @@ import { ThreadsProvider } from '@gitroom/nestjs-libraries/integrations/social/t
 import { FacebookProvider } from '@gitroom/nestjs-libraries/integrations/social/facebook.provider';
 import { InstagramProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.provider';
 import { InstagramStandaloneProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.standalone.provider';
+import { TiktokBusinessProvider } from '@gitroom/nestjs-libraries/integrations/social/tiktok.business.provider';
 import { LinkedinPageProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.page.provider';
 import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 
@@ -335,13 +336,73 @@ describe('a create that cannot be looked up', () => {
   });
 });
 
+// The account's post list may not show a video Facebook is still processing:
+// neither a look-up nor a second send can be trusted there.
+describe('a create that no look-up can confirm', () => {
+  const video = JSON.stringify([{ id: 'm', path: 'https://x.test/a.mp4' }]);
+  const cut = () =>
+    Object.assign(new TypeError('terminated'), {
+      cause: { code: 'UND_ERR_SOCKET' },
+    });
+
+  it.each([
+    ['a video', {}],
+    ['a video with the AI label', { made_with_ai: true }],
+  ])('heartbeats before Facebook gets %s', async (_name, settings) => {
+    const t = setup(FacebookProvider, settings);
+    delete (t.provider as any).postPending;
+    t.row.image = video;
+    const beat = jest.spyOn(heartbeat, 'heartbeatNow');
+    let beatsAtCreate = -1;
+    global.fetch = jest.fn(async () => {
+      beatsAtCreate = beat.mock.calls.length;
+      return response({ id: 'vid' });
+    }) as any;
+    await t.activity.postSocialPending(t.integration, [t.input]);
+    expect(beatsAtCreate).toBe(1);
+    beat.mockRestore();
+  });
+
+  it.each([
+    ['a reset', transportError()],
+    ['an answer cut after 200', cut()],
+  ])('stops a Facebook video after %s', async (_name, error) => {
+    const t = setup(FacebookProvider);
+    t.row.image = video;
+    t.publish.mockRejectedValue(error);
+    await expect(
+      t.activity.postSocial(t.integration, [t.input])
+    ).rejects.toBeInstanceOf(BadBody);
+    expect(t.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops a TikTok post whose answer was lost', async () => {
+    const t = setup(TiktokBusinessProvider);
+    t.publish.mockRejectedValue(transportError());
+    await expect(
+      t.activity.postSocial(t.integration, [t.input])
+    ).rejects.toBeInstanceOf(BadBody);
+  });
+
+  it('keeps the marker when the answer is cut after 200', async () => {
+    const t = setup();
+    const error = cut();
+    t.publish.mockRejectedValue(error);
+    await expect(t.activity.postSocial(t.integration, [t.input])).rejects.toBe(
+      error
+    );
+    expect(JSON.parse(t.row.settings).publishAttemptUncertainAt).toBe(
+      acceptedAt
+    );
+  });
+});
+
 describe('uncertainty classification and compatibility', () => {
   it.each([
     new BadBody('threads', '{}', '{}', 'rejected'),
     Object.assign(new TypeError('fetch failed'), {
       cause: { code: 'ETIMEDOUT', syscall: 'connect' },
     }),
-    new Error('validation failed'),
   ])('leaves no marker after a non-ambiguous failure: %p', async (error) => {
     const { activity, integration, input, publish, row } = setup();
     publish.mockRejectedValue(error);

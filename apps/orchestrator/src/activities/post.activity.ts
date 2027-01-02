@@ -18,6 +18,7 @@ import {
   LATE_POST_MARK,
   latePostReason,
 } from '@gitroom/orchestrator/activities/late.post';
+import { isStopping, stopRequested } from '@gitroom/orchestrator/stopping';
 import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { ApplicationFailure } from '@temporalio/activity';
@@ -152,6 +153,26 @@ export function metaRetryUnsafe(
     )
   );
 }
+
+// One call publishes and nothing can say afterwards whether it did: a Facebook
+// video (see metaRetryUnsafe) and TikTok. Such a create is never sent again.
+function cannotBeConfirmed(
+  providerIdentifier: string,
+  posts: { media?: { path?: string }[] }[]
+) {
+  return (
+    providerIdentifier.startsWith('tiktok') ||
+    metaRetryUnsafe(providerIdentifier, posts)
+  );
+}
+
+// An answer that says what happened. Anything else after the request left, such
+// as a body cut after HTTP 200, may hide a post that is live.
+const isPlatformAnswer = (err: unknown) =>
+  err instanceof BadBody ||
+  err instanceof RefreshToken ||
+  err instanceof Disconnect ||
+  err instanceof PublishedWithError;
 
 export function isMetaTransientError(providerIdentifier: string, err: unknown) {
   if (
@@ -896,6 +917,8 @@ export class PostActivity {
           retry >= INSTAGRAM_MEDIA_RETRY_DELAYS_MS.length ||
           Date.now() - startedAt + INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry] >
             INSTAGRAM_MEDIA_RETRY_BUDGET_MS ||
+          // a stopping process has one early retry, not a second wait
+          (retry > 0 && isStopping()) ||
           !isMetaTransientError(integration.providerIdentifier, err) ||
           metaRetryUnsafe(integration.providerIdentifier, mappedPosts) ||
           !provider.findRecentPublication
@@ -907,7 +930,12 @@ export class PostActivity {
             (err as Error).message
           }"`
         );
-        await timer(INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry]);
+        // an update ends the wait: try now rather than be cut in it, which
+        // would mark a post that was never sent as "could not confirm"
+        await Promise.race([
+          timer(INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry]),
+          stopRequested,
+        ]);
         const found: { post: PostDetails; recent: PostResponse }[] = [];
         try {
           for (const post of mappedPosts) {
@@ -1020,7 +1048,8 @@ export class PostActivity {
     posts: PublicationPost[],
     publish: () => Promise<T>,
     published: (result: T) => { id: string; postId: string; url: string }[],
-    lookup = true
+    lookup = true,
+    unconfirmable = false
   ): Promise<T> {
     const startedAt = new Date().toISOString();
     const mark = async (at?: string) => {
@@ -1033,18 +1062,29 @@ export class PostActivity {
       }
     };
     if (lookup) await mark(startedAt);
-    else heartbeatNow();
+    // with details a lost worker reads as "outcome unknown", not "never started"
+    if (!lookup || unconfirmable) heartbeatNow();
 
     let result: T;
     try {
       result = await publish();
     } catch (err) {
-      if (isTransientNetworkError(err) && !isBeforeConnectError(err)) {
-        if (!lookup) await mark(startedAt);
-      } else if (lookup) {
+      if (isPlatformAnswer(err) || isBeforeConnectError(err)) {
         // refused, or never reached the platform: nothing to look up. A failed
         // write leaves the marker, which only costs the next attempt a look-up.
-        await mark().catch(() => {});
+        if (lookup) await mark().catch(() => {});
+        throw err;
+      }
+      if (!lookup && isTransientNetworkError(err)) await mark(startedAt);
+      if (unconfirmable) {
+        // any other error makes the workflow send again
+        console.error('The answer to a publish was lost', err);
+        throw new BadBody(
+          integration.providerIdentifier,
+          '{}',
+          '{}',
+          'The platform may have received this post. Please check your account before posting it again.'
+        );
       }
       throw err;
     }
@@ -1098,7 +1138,8 @@ export class PostActivity {
             postId,
             url: releaseURL,
           })),
-      mappedPosts.every((post) => this.reconciliationEnabled(provider, post))
+      mappedPosts.every((post) => this.reconciliationEnabled(provider, post)),
+      cannotBeConfirmed(integration.providerIdentifier, mappedPosts)
     );
     return result?.map((response) => {
       const post = posts.find((post) => post.id === response.id);

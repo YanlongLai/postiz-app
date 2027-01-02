@@ -1,5 +1,6 @@
 import { INestApplicationContext } from '@nestjs/common';
 import { TemporalWorkerManagerService } from 'nestjs-temporal-core';
+import { announceStop } from '@gitroom/orchestrator/stopping';
 
 // DappGo: an update replaces the Pod while posts are being published. The
 // worker stops taking work at once (the new Pod takes it) and finishes the
@@ -50,6 +51,7 @@ export function drainOnStop(
     // dotenv and PM2 both pass the signal on
     if (stopping) return;
     stopping = true;
+    announceStop();
     const started = Date.now();
     console.log(`Orchestrator: ${signal}, finishing the running activities`);
     let done = false;
