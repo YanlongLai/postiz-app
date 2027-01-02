@@ -18,6 +18,7 @@ import {
   LATE_POST_MARK,
   latePostReason,
 } from '@gitroom/orchestrator/activities/late.post';
+import { isStopping, stopRequested } from '@gitroom/orchestrator/stopping';
 import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { ApplicationFailure } from '@temporalio/activity';
@@ -44,6 +45,7 @@ import {
 } from '@gitroom/nestjs-libraries/temporal/temporal.search.attribute';
 import { SubscriptionService } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/subscription.service';
 import {
+  heartbeatNow,
   setHeartbeatDetails,
   withHeartbeat,
 } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
@@ -151,6 +153,26 @@ export function metaRetryUnsafe(
     )
   );
 }
+
+// One call publishes and nothing can say afterwards whether it did: a Facebook
+// video (see metaRetryUnsafe) and TikTok. Such a create is never sent again.
+function cannotBeConfirmed(
+  providerIdentifier: string,
+  posts: { media?: { path?: string }[] }[]
+) {
+  return (
+    providerIdentifier.startsWith('tiktok') ||
+    metaRetryUnsafe(providerIdentifier, posts)
+  );
+}
+
+// An answer that says what happened. Anything else after the request left, such
+// as a body cut after HTTP 200, may hide a post that is live.
+const isPlatformAnswer = (err: unknown) =>
+  err instanceof BadBody ||
+  err instanceof RefreshToken ||
+  err instanceof Disconnect ||
+  err instanceof PublishedWithError;
 
 export function isMetaTransientError(providerIdentifier: string, err: unknown) {
   if (
@@ -405,6 +427,7 @@ export class PostActivity {
           this.assertCommentNotLate(integration, posts[0]);
         if (integration.providerIdentifier !== 'threads') {
           await assertOnTime();
+          heartbeatNow();
           return publish();
         }
         const confirmed = await this.confirmedPublication(integration, posts);
@@ -894,6 +917,8 @@ export class PostActivity {
           retry >= INSTAGRAM_MEDIA_RETRY_DELAYS_MS.length ||
           Date.now() - startedAt + INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry] >
             INSTAGRAM_MEDIA_RETRY_BUDGET_MS ||
+          // a stopping process has one early retry, not a second wait
+          (retry > 0 && isStopping()) ||
           !isMetaTransientError(integration.providerIdentifier, err) ||
           metaRetryUnsafe(integration.providerIdentifier, mappedPosts) ||
           !provider.findRecentPublication
@@ -905,7 +930,12 @@ export class PostActivity {
             (err as Error).message
           }"`
         );
-        await timer(INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry]);
+        // an update ends the wait: try now rather than be cut in it, which
+        // would mark a post that was never sent as "could not confirm"
+        await Promise.race([
+          timer(INSTAGRAM_MEDIA_RETRY_DELAYS_MS[retry]),
+          stopRequested,
+        ]);
         const found: { post: PostDetails; recent: PostResponse }[] = [];
         try {
           for (const post of mappedPosts) {
@@ -1008,26 +1038,76 @@ export class PostActivity {
     }
   }
 
+  // The marker is written before the create and removed once the outcome is on
+  // the row, so a worker that dies in between leaves it: the next attempt then
+  // asks the platform first (reconcilePublications). Without it, a worker that
+  // died in its first 15 seconds looked like one that never started, and the
+  // workflow sent the post a second time (lab, 2027-01-01).
   private async publishAttempt<T>(
     integration: Integration,
     posts: PublicationPost[],
-    publish: () => Promise<T>
+    publish: () => Promise<T>,
+    published: (result: T) => { id: string; postId: string; url: string }[],
+    lookup = true,
+    unconfirmable = false
   ): Promise<T> {
     const startedAt = new Date().toISOString();
+    const mark = async (at?: string) => {
+      for (const post of posts) {
+        await this._postService.setPublishAttemptUncertain(
+          post.id,
+          integration.organizationId,
+          at
+        );
+      }
+    };
+    if (lookup) await mark(startedAt);
+    // with details a lost worker reads as "outcome unknown", not "never started"
+    if (!lookup || unconfirmable) heartbeatNow();
+
+    let result: T;
     try {
-      return await publish();
+      result = await publish();
     } catch (err) {
-      if (isTransientNetworkError(err) && !isBeforeConnectError(err)) {
-        for (const post of posts) {
-          await this._postService.setPublishAttemptUncertain(
-            post.id,
-            integration.organizationId,
-            startedAt
-          );
-        }
+      if (isPlatformAnswer(err) || isBeforeConnectError(err)) {
+        // refused, or never reached the platform: nothing to look up. A failed
+        // write leaves the marker, which only costs the next attempt a look-up.
+        if (lookup) await mark().catch(() => {});
+        throw err;
+      }
+      if (!lookup && isTransientNetworkError(err)) await mark(startedAt);
+      if (unconfirmable) {
+        // any other error makes the workflow send again
+        console.error('The answer to a publish was lost', err);
+        throw new BadBody(
+          integration.providerIdentifier,
+          '{}',
+          '{}',
+          'The platform may have received this post. Please check your account before posting it again.'
+        );
       }
       throw err;
     }
+
+    if (lookup) {
+      // The platform has it: nothing from here on may fail the activity, a
+      // failed activity is published again.
+      try {
+        for (const { id, postId, url } of published(result)) {
+          if (!postId) continue;
+          await this._postService.updateResolvedRelease(
+            id,
+            integration.organizationId,
+            postId,
+            url
+          );
+        }
+        await mark();
+      } catch (err) {
+        console.error('Could not store the result of a publish', err);
+      }
+    }
+    return result;
   }
 
   private async publishWithReconciliation(
@@ -1043,9 +1123,23 @@ export class PostActivity {
     );
     if (recovered) return recovered;
     await beforeCreate?.();
-    const result = await this.publishAttempt(integration, posts, publish);
     const provider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
+    );
+    const result = await this.publishAttempt(
+      integration,
+      posts,
+      publish,
+      (responses) =>
+        (responses || [])
+          .filter((response) => response.status !== 'pending')
+          .map(({ id, postId, releaseURL }) => ({
+            id,
+            postId,
+            url: releaseURL,
+          })),
+      mappedPosts.every((post) => this.reconciliationEnabled(provider, post)),
+      cannotBeConfirmed(integration.providerIdentifier, mappedPosts)
     );
     return result?.map((response) => {
       const post = posts.find((post) => post.id === response.id);
@@ -1150,7 +1244,15 @@ export class PostActivity {
     let result: PendingCheckResponse;
     try {
       result = mutation
-        ? await this.publishAttempt(integration, [original], () => run(data))
+        ? await this.publishAttempt(
+            integration,
+            [original],
+            () => run(data),
+            (done) =>
+              done.status === 'completed'
+                ? [{ id, postId: done.postId, url: done.releaseURL }]
+                : []
+          )
         : await run(data);
     } catch (err) {
       if (!mutation || !this.mayHavePublished(integration, data, err)) {

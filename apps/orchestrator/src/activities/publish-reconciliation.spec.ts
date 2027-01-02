@@ -29,10 +29,12 @@ jest.mock('@gitroom/helpers/utils/timer', () => ({
   timer: jest.fn(async () => {}),
 }));
 import { PostActivity } from './post.activity';
+import * as heartbeat from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import { ThreadsProvider } from '@gitroom/nestjs-libraries/integrations/social/threads.provider';
 import { FacebookProvider } from '@gitroom/nestjs-libraries/integrations/social/facebook.provider';
 import { InstagramProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.provider';
 import { InstagramStandaloneProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.standalone.provider';
+import { TiktokBusinessProvider } from '@gitroom/nestjs-libraries/integrations/social/tiktok.business.provider';
 import { LinkedinPageProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.page.provider';
 import { BadBody } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 
@@ -85,6 +87,9 @@ function setup(Provider: any = ThreadsProvider, settings: any = {}) {
     }),
     updatePost: jest.fn(async (_id, postId, releaseURL) =>
       Object.assign(row, { releaseId: postId, releaseURL, state: 'PUBLISHED' })
+    ),
+    updateResolvedRelease: jest.fn(async (_id, _org, releaseId, releaseURL) =>
+      Object.assign(row, { releaseId, releaseURL })
     ),
     getStoryFrameReceipts: jest.fn(async () => ({ receipts: [] })),
   };
@@ -247,18 +252,162 @@ describe.each(providers)('%p publish reconciliation', (Provider) => {
   });
 });
 
+// An update, a crash or a lost node ends the worker between the create and its
+// result. Under 15 seconds no heartbeat was recorded, so the workflow runs the
+// activity again: it must ask the platform before it sends.
+describe.each(providers)('%p worker stopped during the create', (Provider) => {
+  const stopped = async (t: ReturnType<typeof setup>) => {
+    let entered: () => void;
+    const reached = new Promise<void>((resolve) => (entered = resolve));
+    t.publish.mockImplementationOnce(() => {
+      entered();
+      return new Promise(() => {}); // the process is gone, nothing returns
+    });
+    void t.activity.postSocial(t.integration, [t.input]);
+    await reached;
+    expect(JSON.parse(t.row.settings).publishAttemptUncertainAt).toBe(
+      acceptedAt
+    );
+  };
+
+  it('does not send again what the platform accepted', async () => {
+    const t = setup(Provider);
+    await stopped(t);
+    global.fetch = jest.fn().mockResolvedValue(response(recent(t.provider)));
+    await expect(
+      t.activity.postSocial(t.integration, [t.input])
+    ).resolves.toEqual([expect.objectContaining({ postId: 'recovered' })]);
+    expect(t.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends once what the platform never got', async () => {
+    const t = setup(Provider);
+    await stopped(t);
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(
+        response(
+          t.provider.identifier === 'linkedin-page'
+            ? { elements: [] }
+            : { data: [] }
+        )
+      )
+      .mockResolvedValueOnce(response({ id: 'new' }));
+    await expect(
+      t.activity.postSocial(t.integration, [t.input])
+    ).resolves.toEqual([expect.objectContaining({ postId: 'new' })]);
+    expect(t.publish).toHaveBeenCalledTimes(2);
+    expect(t.row.releaseId).toBe('new');
+    expect(
+      JSON.parse(t.row.settings).publishAttemptUncertainAt
+    ).toBeUndefined();
+  });
+});
+
+it('a result that cannot be stored never fails a published post', async () => {
+  const t = setup();
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+  t.service.updateResolvedRelease.mockRejectedValue(new Error('database gone'));
+  global.fetch = jest.fn().mockResolvedValue(response({ id: 'new' }));
+  await expect(
+    t.activity.postSocial(t.integration, [t.input])
+  ).resolves.toEqual([expect.objectContaining({ postId: 'new' })]);
+  // the marker stays: a repeat looks the post up first
+  expect(JSON.parse(t.row.settings).publishAttemptUncertainAt).toBe(acceptedAt);
+});
+
+// A worker that dies before its first heartbeat reads as "never started" and
+// the create runs again: where nothing can be looked up, say it started.
+describe('a create that cannot be looked up', () => {
+  it.each([
+    ['a provider without lookup', false, 1],
+    ['a provider with lookup', true, 0],
+  ])('heartbeats before the create: %s', async (_name, lookup, beats) => {
+    const { activity, provider, integration, input, publish } = setup();
+    const beat = jest.spyOn(heartbeat, 'heartbeatNow');
+    if (!lookup) provider.findRecentPublication = undefined;
+    publish.mockImplementationOnce(async () => {
+      expect(beat).toHaveBeenCalledTimes(beats);
+      return [{ id: input.id, postId: 'new', releaseURL: 'url' }] as any;
+    });
+    await activity.postSocial(integration, [input]);
+    expect(publish).toHaveBeenCalledTimes(1);
+    beat.mockRestore();
+  });
+});
+
+// The account's post list may not show a video Facebook is still processing:
+// neither a look-up nor a second send can be trusted there.
+describe('a create that no look-up can confirm', () => {
+  const video = JSON.stringify([{ id: 'm', path: 'https://x.test/a.mp4' }]);
+  const cut = () =>
+    Object.assign(new TypeError('terminated'), {
+      cause: { code: 'UND_ERR_SOCKET' },
+    });
+
+  it.each([
+    ['a video', {}],
+    ['a video with the AI label', { made_with_ai: true }],
+  ])('heartbeats before Facebook gets %s', async (_name, settings) => {
+    const t = setup(FacebookProvider, settings);
+    delete (t.provider as any).postPending;
+    t.row.image = video;
+    const beat = jest.spyOn(heartbeat, 'heartbeatNow');
+    let beatsAtCreate = -1;
+    global.fetch = jest.fn(async () => {
+      beatsAtCreate = beat.mock.calls.length;
+      return response({ id: 'vid' });
+    }) as any;
+    await t.activity.postSocialPending(t.integration, [t.input]);
+    expect(beatsAtCreate).toBe(1);
+    beat.mockRestore();
+  });
+
+  it.each([
+    ['a reset', transportError()],
+    ['an answer cut after 200', cut()],
+  ])('stops a Facebook video after %s', async (_name, error) => {
+    const t = setup(FacebookProvider);
+    t.row.image = video;
+    t.publish.mockRejectedValue(error);
+    await expect(
+      t.activity.postSocial(t.integration, [t.input])
+    ).rejects.toBeInstanceOf(BadBody);
+    expect(t.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops a TikTok post whose answer was lost', async () => {
+    const t = setup(TiktokBusinessProvider);
+    t.publish.mockRejectedValue(transportError());
+    await expect(
+      t.activity.postSocial(t.integration, [t.input])
+    ).rejects.toBeInstanceOf(BadBody);
+  });
+
+  it('keeps the marker when the answer is cut after 200', async () => {
+    const t = setup();
+    const error = cut();
+    t.publish.mockRejectedValue(error);
+    await expect(t.activity.postSocial(t.integration, [t.input])).rejects.toBe(
+      error
+    );
+    expect(JSON.parse(t.row.settings).publishAttemptUncertainAt).toBe(
+      acceptedAt
+    );
+  });
+});
+
 describe('uncertainty classification and compatibility', () => {
   it.each([
     new BadBody('threads', '{}', '{}', 'rejected'),
     Object.assign(new TypeError('fetch failed'), {
       cause: { code: 'ETIMEDOUT', syscall: 'connect' },
     }),
-    new Error('validation failed'),
-  ])('does not mark a non-ambiguous failure: %p', async (error) => {
-    const { activity, integration, input, publish, service } = setup();
+  ])('leaves no marker after a non-ambiguous failure: %p', async (error) => {
+    const { activity, integration, input, publish, row } = setup();
     publish.mockRejectedValue(error);
     await expect(activity.postSocial(integration, [input])).rejects.toBe(error);
-    expect(service.setPublishAttemptUncertain).not.toHaveBeenCalled();
+    expect(JSON.parse(row.settings).publishAttemptUncertainAt).toBeUndefined();
   });
 
   it('retains existing publishing behavior for a provider without lookup', async () => {

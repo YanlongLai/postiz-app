@@ -43,6 +43,7 @@ module.exports = {
     // package.json are needed even though no spec imports them directly.
     '<rootDir>/apps/orchestrator/src/activities/*.(spec|test).ts',
     '<rootDir>/apps/orchestrator/src/workflows/*.(spec|test).ts',
+    '<rootDir>/apps/orchestrator/src/drain.spec.ts',
   ],
   testPathIgnorePatterns: [
     '/node_modules/',
